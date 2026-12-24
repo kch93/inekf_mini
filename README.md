@@ -88,7 +88,7 @@ colcon build --base-paths src --packages-select inEKF_mini
 - 傳播的均值：World 對照 RK4 積分；Body 對照 World
 - 傳播的 Φ：**四種組合 × 有無槓桿臂 × |ω| 從 0 到 20 rad/s**，用有限差分重建，跟 `propagate()` 的 P 比較 (相對誤差 < 1e-6)
 - 修正：位置、速度、方向向量、接觸點四種量測，四種組合從同一個先驗出發結果要一致，並對照數值 H 的 EKF
-- 接觸點加入狀態時的共變異數 (F、G 用有限差分重建，含一般的 b 係數)；移除接觸點後 P 是原本的子矩陣
+- 接觸點加入狀態時的均值與共變異數：7 種 b 係數 (含反號、b0 + outer_ref、b3 不等於 −b2) × 兩種 block frame × 四種組合，同一步加入兩個點，F、G 用有限差分重建；移除接觸點後 P 是原本的子矩陣
 
 `test_contact_aided_inekf`：模擬帶 IMU 雜訊、bias 隨機遊走、對角步態接觸的軌跡，四種組合各跑 16 次，
 base 狀態 (15 維) 的平均 NEES ≈ 13.3 (期望 15，略保守是因為濾波器假設接觸點會微滑)。
@@ -109,7 +109,7 @@ python3 src/inEKF_mini/src/plot.py
 
 ## 2026-12 檢驗時修掉的問題
 
-用上面的測試抓到的 (`test_inekf_math` 的 74 項，原本的程式碼有 63 項失敗)：
+用上面的測試抓到的 (`test_inekf_math` 的 130 項，原本的程式碼有 119 項失敗)：
 
 1. **IMU 外參沒進 bias Jacobian**：Φ 的 bias 欄假設 `w = w_raw − b_g`，實際是 `R_ib (w_raw − b_g)`。Cassie 的 `R_ib = diag(1, −1, −1)`，y、z 軸 bias 的修正方向是反的。槓桿臂的向心項對 b_g 的耦合也補上了。
 2. **過程噪聲沒轉到 base frame** (各軸不同的雜訊會轉錯方向)。

@@ -562,6 +562,114 @@ TEST_P(AugmentTest, CovarianceMatchesFiniteDifference) {
 INSTANTIATE_TEST_SUITE_P(AllConfigs, AugmentTest,
                          ::testing::Combine(::testing::Values(0, 1, 2, 3), ::testing::Values(1.0, 2.0)));
 
+// 5b. 一般的 b 向量：b0 + outer_ref、b1、b3 正負號、兩種 block frame、同一步加入兩個接觸點。
+//     參考答案只用「物理」量測模型 (world 量)，跟函式庫的推導無關：
+//       Body  block：data = Rᵀ (b0·o − b1·v − b2·p − b3·d)   →  d = (b0·o − R·data − b1·v − b2·p) / b3
+//       World block：data = b0·R·o + b1·v + b2·p + b3·d      →  d = (data − b0·R·o − b1·v − b2·p) / b3
+//     (不管狀態存 World 還是 Body，同一個 block 的物理意義都一樣)
+namespace {
+struct GenBlock : inekf::DynamicCorrectionBlock {
+    GenBlock(const Eigen::Vector4d& bb, FrameType ft, int n) {
+        b = bb;
+        frame_type = ft;
+        process_noise = Matrix3d::Identity() * 1e-4;
+        obs.resize(n);
+    }
+};
+const std::vector<Eigen::Vector4d> kGeneralB = {
+    Eigen::Vector4d(0, 0, 1, -1),     // 腳的接觸點 (標準寫法)
+    Eigen::Vector4d(0, 0, -1, 1),     // 同一個量測反號寫
+    Eigen::Vector4d(0, 0, 2, -2),
+    Eigen::Vector4d(0, 0, 1, 0.5),    // b3 跟 b2 不綁在一起
+    Eigen::Vector4d(0.7, 0.3, 1, -1.5),
+    Eigen::Vector4d(1, 0, 0, 1),      // 只跟 R、d 有關 (含 outer_ref)
+    Eigen::Vector4d(0, 1, 0, -1),     // 跟 v、d 有關
+};
+}  // namespace
+
+class GeneralAugmentTest : public ::testing::TestWithParam<std::tuple<int, int, bool>> {};
+
+TEST_P(GeneralAugmentTest, CovarianceMatchesFiniteDifference) {
+    const auto [cfg_idx, b_idx, world_block] = GetParam();
+    const auto [f, e] = kAllConfigs[cfg_idx];
+    const Eigen::Vector4d bb = kGeneralB[b_idx];
+    const FrameType bf = world_block ? FrameType::World : FrameType::Body;
+    std::mt19937 rng(60 + 10 * cfg_idx + b_idx);
+    auto c = makeConfig(rng, false);
+    RobotState s(c, f, e);
+    inekf::CorrectionRegistry reg;
+    auto blk = reg.addBlock<GenBlock>(bb, bf, 2);
+
+    const Matrix3d R0 = randomRotation(rng);
+    const Vector3d v0 = randomVec(rng), p0 = randomVec(rng);
+    setWorldState(s, R0, v0, p0);
+    s.set_theta((VectorXd(6) << randomVec(rng, 0.01), randomVec(rng, 0.1)).finished());
+    const int n = s.dim_P();
+    const MatrixXd P0 = randomSPD(rng, n, 0.1);
+    s.set_P(P0);
+    const RobotState before = s;
+
+    std::vector<Vector3d> y = {randomVec(rng), randomVec(rng)}, o = {randomVec(rng), randomVec(rng)};
+    std::vector<Matrix3d> N = {randomSPD(rng, 3, 0.05), randomSPD(rng, 3, 0.05)};
+    for (int i = 0; i < 2; ++i) {
+        blk->obs[i].is_active = true;
+        blk->obs[i].data = y[i];
+        blk->obs[i].outer_ref = o[i];
+        blk->obs[i].noise = N[i];
+    }
+    blk->correct(s);  // 沒有已在狀態裡的觀測 → 只做擴增
+    ASSERT_EQ(s.dim_P(), n + 6);
+    ASSERT_EQ(*blk->obs[0].index_ptr, 5);
+    ASSERT_EQ(*blk->obs[1].index_ptr, 6);
+
+    auto dNew = [&](const MatrixXd& Xw, const Vector3d& yy, const Vector3d& oo) -> Vector3d {
+        const Matrix3d R = Xw.block<3, 3>(0, 0);
+        const Vector3d v = Xw.col(3).head<3>(), p = Xw.col(4).head<3>();
+        const Vector3d rhs = world_block ? Vector3d(yy - bb[0] * R * oo) : Vector3d(bb[0] * oo - R * yy);
+        return (rhs - bb[1] * v - bb[2] * p) / bb[3];
+    };
+    for (int i = 0; i < 2; ++i)
+        EXPECT_LT((worldX(s).col(5 + i).head<3>() - dNew(worldX(before), y[i], o[i])).norm(), 1e-9)
+            << name(f, e) << " 均值 i=" << i;
+
+    // 擴增後兩個新 d 的誤差 (6 維)
+    auto augErr = [&](const RobotState& pert, const std::vector<Vector3d>& yy) -> VectorXd {
+        RobotState t = s;
+        const MatrixXd Xt = worldX(pert);
+        MatrixXd Xw = MatrixXd::Identity(7, 7);
+        Xw.topLeftCorner(3, 5) = Xt.topLeftCorner(3, 5);
+        for (int i = 0; i < 2; ++i) Xw.col(5 + i).head<3>() = dNew(Xt, yy[i], o[i]);
+        t.set_X(f == FrameType::World ? Xw : MatrixXd(inekf::SEk3::inverse(Xw)));
+        t.set_theta(pert.get_theta());
+        return stateError(t, s).tail(6);
+    };
+    MatrixXd F(6, n), G(6, 6);
+    for (int j = 0; j < n; ++j) {
+        RobotState sp = before, sm = before;
+        VectorXd dd = VectorXd::Zero(n);
+        dd(j) = 1e-6;
+        perturb(sp, dd);
+        perturb(sm, -dd);
+        F.col(j) = (augErr(sp, y) - augErr(sm, y)) / 2e-6;
+    }
+    for (int j = 0; j < 6; ++j) {
+        auto yp = y, ym = y;
+        yp[j / 3](j % 3) += 1e-6;
+        ym[j / 3](j % 3) -= 1e-6;
+        G.col(j) = (augErr(before, yp) - augErr(before, ym)) / 2e-6;
+    }
+    MatrixXd Nb = MatrixXd::Zero(6, 6);
+    Nb.topLeftCorner(3, 3) = N[0];
+    Nb.bottomRightCorner(3, 3) = N[1];
+    MatrixXd P_expect(n + 6, n + 6);
+    P_expect << P0, P0 * F.transpose(), F * P0, F * P0 * F.transpose() + G * Nb * G.transpose();
+    EXPECT_LT((s.get_P() - P_expect).norm() / P_expect.norm(), 1e-5)
+        << name(f, e) << " b=" << bb.transpose() << " block=" << (world_block ? "World" : "Body");
+}
+
+INSTANTIATE_TEST_SUITE_P(AllConfigs, GeneralAugmentTest,
+                         ::testing::Combine(::testing::Values(0, 1, 2, 3), ::testing::Range(0, 7), ::testing::Bool()));
+
 // ---------------------------------------------------------------------------
 // 6. 狀態縮減
 // ---------------------------------------------------------------------------
