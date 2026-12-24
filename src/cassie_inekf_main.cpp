@@ -2,17 +2,15 @@
 #include <fstream>
 #include <vector>
 #include <chrono>
+#include <cmath>
+#include <sstream>
 
-#include "inekf_mini/robot_state.h"
-#include "inekf_mini/correction.h"
-#include "inEKF_mini/cassie_kinematics_block.h" // 包含你定義的 CassieKinematicsCorrection
+#include "inekf_mini/contact_aided_inekf.h"
+#include "inEKF_mini/cassie_kinematics.h"
 
-// colcon build --packages-select inEKF_mini --symlink-install
+// colcon build --base-paths src --packages-select inEKF_mini --cmake-args -DCMAKE_BUILD_TYPE=Release
 // source install/setup.bash
-// ros2 run inEKF_mini cassie_inekf_app
-
-// colcon build --packages-select inEKF_mini --cmake-args -DCMAKE_BUILD_TYPE=Release
-// 如果你只是用一般的 colcon build，它預設是 Debug 模式，這會導致 Eigen 矩陣運算慢了 10 倍。請嘗試用 Release 模式重新編譯：
+// ros2 run inEKF_mini cassie_inekf_app      (要在 workspace 根目錄執行：資料路徑是相對路徑)
 
 using namespace inekf;
 
@@ -64,18 +62,18 @@ int main() {
     if (data_stream.empty()) { std::cerr << "載入失敗！" << std::endl; return 1; }
 
     // 2. 初始化
-    RobotStateConfig config;
-    config.bias_estimate_enable = true;
-    config.R_imu_in_base << 1, 0, 0, 0, -1, 0, 0, 0, -1; 
-    // config.p_imu_in_base << 0.03155, 0, -0.07996;
-    config.p_imu_in_base << 0, 0, 0;
-    auto state = std::make_shared<RobotState>(config, FrameType::World, ErrorType::RightInvariant);
-    
-    CorrectionRegistry registry;
-    std::string urdf = root_path + "cassie_description/urdf/cassie.urdf";
-    auto cassie_leg = registry.addBlock<CassieKinematicsCorrection>(urdf);
+    ContactAidedInEKF::Config config;
+    config.frame = FrameType::World;
+    config.error = ErrorType::RightInvariant;
+    config.state.bias_estimate_enable = true;
+    config.state.R_imu_in_base << 1, 0, 0, 0, -1, 0, 0, 0, -1;  // Cassie 的 IMU 上下顛倒裝
+    config.state.p_imu_in_base << 0, 0, 0;
+    config.contact_velocity_std = std::sqrt(1e-5);              // 腳底接觸點的隨機遊走
+    ContactAidedInEKF filter(2, config);                         // 左腳、右腳
+    filter.setState(Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), Eigen::Vector3d(0, 0, 1));
 
-    state->set_position(Eigen::Vector3d(0, 0, 1));
+    CassieKinematics kinematics(root_path + "cassie_description/urdf/cassie.urdf");
+    constexpr double kZuptSpeed = 0.65;  // 腳速度低於這個值就當作靜止接觸 [m/s]
 
     // // 3. 準備結果緩衝區 (避免迴圈內寫入檔案)
     std::stringstream res_ss;
@@ -94,7 +92,7 @@ int main() {
         last_t = data.t;
 
         // A. 傳播與修正
-        state->propagate(data.gyro, data.acc, dt);
+        filter.propagate(data.gyro, data.acc, dt);
 
         // 自己判定接觸(ZUPT)
         Eigen::VectorXd dq = Eigen::VectorXd::Zero(data.enc.size());
@@ -103,27 +101,32 @@ int main() {
             // 差分太大代表 encoder 還沒穩定，直接給零
             if (dq_candidate.norm() < 50.0) {
                 dq = dq_candidate;
-    }
+            }
         }
 
-        auto [left_vel_norm, right_vel_norm] = cassie_leg->set_measurements(*state, data.enc, dq, data.gyro);
+        const auto feet = kinematics.compute(data.enc, dq, filter.bodyVelocity(), filter.angularVelocity(data.gyro));
+        std::vector<ContactMeasurement> contacts(2);
+        for (int i = 0; i < 2; ++i) {
+            contacts[i].active = feet[i].speed < kZuptSpeed;   // 改用資料裡的接觸旗標：data.contact[i] > 0
+            contacts[i].position = feet[i].position;
+            contacts[i].covariance = feet[i].covariance;
+        }
 
         zupt_ss << data.t << ","
-        << (int)cassie_leg->obs[0].is_active << ","
-        << (int)cassie_leg->obs[1].is_active << ","
+        << (int)contacts[0].active << ","
+        << (int)contacts[1].active << ","
         << data.contact[0] << ","
         << data.contact[1] << ","
-        << left_vel_norm << ","    // 新增
-        << right_vel_norm << "\n"; // 新增
+        << feet[0].speed << ","
+        << feet[1].speed << "\n";
 
-        // cassie_leg->set_measurements(data.enc, data.contact);
-        cassie_leg->correct(*state);
+        filter.correctContacts(contacts);
 
         // B. 緩衝結果
         if (step % 1 == 0) { // 可以調整儲存頻率
-            const auto& p = state->get_position();
-            const auto& v = state->get_velocity();
-            const auto& R = state->get_rotation();
+            const Eigen::Vector3d p = filter.position();
+            const Eigen::Vector3d v = filter.velocity();
+            const Eigen::Matrix3d R = filter.rotation();
             res_ss << p.x() << "," << p.y() << "," << p.z() << ","
                    << v.x() << "," << v.y() << "," << v.z() << ","
                    << R(0,0) << "," << R(0,1) << "," << R(0,2) << ","
