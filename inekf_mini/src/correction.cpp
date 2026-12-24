@@ -59,9 +59,10 @@ void invariantUpdate(RobotState& state, FrameType frame_type, const Eigen::Vecto
     const Eigen::MatrixXd PHT = P * H.transpose();
     const Eigen::MatrixXd S = H * PHT + N;
     const Eigen::MatrixXd K = S.ldlt().solve(PHT.transpose()).transpose();
-    // Joseph form：(I − KH) P (I − KH)ᵀ + K N Kᵀ
-    const Eigen::MatrixXd IKH = Eigen::MatrixXd::Identity(n, n) - K * H;
-    Eigen::MatrixXd P_new = IKH * P * IKH.transpose() + K * N * K.transpose();
+    // K 是最佳增益時 Joseph form (I−KH)P(I−KH)ᵀ + KNKᵀ = P − K (PHᵀ)ᵀ。
+    // 用後者：O(n²m) 而不是 O(n³)，再對稱化
+    Eigen::MatrixXd P_new = P;
+    P_new.noalias() -= K * PHT.transpose();
     P_new = 0.5 * (P_new + P_new.transpose()).eval();
 
     const Eigen::VectorXd delta = K * Z;

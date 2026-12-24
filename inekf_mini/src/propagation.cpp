@@ -22,18 +22,25 @@ struct PropagationTerms {
 
 // Ψ1 = ∫₀^dt (Γ0(ws) a)^ Γ1(ws) s ds,   Ψ2 = ∫₀^dt (dt − s) (Γ0(ws) a)^ Γ1(ws) s ds
 // (推導：v 對 b_g 的敏感度 = −[v⁺]× R Γ1 dt + R Ψ1，Ψ2 是 Ψ1 再積一次)。
-// 被積函數是解析函數，8 點 Gauss-Legendre 在 |w|·dt ≤ 1 時相對誤差 < 1e-12；
+// 被積函數是解析函數：|w|·dt < 0.2 (一般 IMU 頻率) 用 4 點 Gauss-Legendre (相對誤差 ~1e-10)，
+// 否則 8 點 (|w|·dt ≤ 1 時 < 1e-12)；
 // 舊版的閉式解要除以 |w|⁷，|w| 很小 (幾乎靜止) 時會相消。
 void computeBiasTerms(const Eigen::Vector3d& w, const Eigen::Vector3d& a, double dt, PropagationTerms& G) {
     static const double x[8] = {-0.9602898564975363, -0.7966664774136267, -0.5255324099163290, -0.1834346424956498,
                                  0.1834346424956498,  0.5255324099163290,  0.7966664774136267,  0.9602898564975363};
     static const double wt[8] = {0.1012285362903763, 0.2223810344533745, 0.3137066458778873, 0.3626837833783620,
                                  0.3626837833783620, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763};
+    static const double x4[4] = {-0.8611363115940526, -0.3399810435848563, 0.3399810435848563, 0.8611363115940526};
+    static const double wt4[4] = {0.3478548451374538, 0.6521451548625461, 0.6521451548625461, 0.3478548451374538};
+    const bool small = w.norm() * dt < 0.2;
+    const int n = small ? 4 : 8;
+    const double* xs = small ? x4 : x;
+    const double* ww = small ? wt4 : wt;
     G.Psi1.setZero();
     G.Psi2.setZero();
-    for (int i = 0; i < 8; ++i) {
-        const double s = 0.5 * dt * (x[i] + 1.0);
-        const double ws = 0.5 * dt * wt[i];
+    for (int i = 0; i < n; ++i) {
+        const double s = 0.5 * dt * (xs[i] + 1.0);
+        const double ws = 0.5 * dt * ww[i];
         const Eigen::Vector3d phi = w * s;
         const Eigen::Matrix3d f = skew(GammaSO3(phi, 0) * a) * GammaSO3(phi, 1) * s;
         G.Psi1 += ws * f;

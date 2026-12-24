@@ -28,6 +28,7 @@ Eigen::Matrix3d GammaSO3(const Eigen::Vector3d& w, int m) {
             c += tc;
             tb *= -theta2 / ((2 * k + 2 + m) * (2 * k + 3 + m));
             tc *= -theta2 / ((2 * k + 3 + m) * (2 * k + 4 + m));
+            if (std::abs(tb) < 1e-18 && std::abs(tc) < 1e-18) break;  // 後面的項已經在捨入誤差以下
         }
     } else {
         b = std::sin(theta) / theta;
