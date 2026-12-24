@@ -311,6 +311,36 @@ INSTANTIATE_TEST_SUITE_P(AllConfigs, PhiTest,
                          ::testing::Combine(::testing::Values(0, 1, 2, 3), ::testing::Bool(),
                                             ::testing::Values(20.0, 2.0, 1e-2, 1e-3, 1e-4, 2e-5, 0.0)));
 
+// 很多接觸點 (5 個)：傳播用到「擴增向量的區塊結構」，用有限差分的 Φ 檢查，四種組合 × 有無槓桿臂
+TEST(Propagation, ManyContactsMatchFiniteDifference) {
+    for (int cfg_idx = 0; cfg_idx < 4; ++cfg_idx) {
+        for (bool lever : {false, true}) {
+            const auto [f, e] = kAllConfigs[cfg_idx];
+            std::mt19937 rng(70 + cfg_idx);
+            auto c = makeConfig(rng, lever);
+            auto rig = makeRig(c, f, e, 5);
+            const Matrix3d R0 = randomRotation(rng);
+            const Vector3d v0 = randomVec(rng), p0 = randomVec(rng);
+            std::vector<Vector3d> d;
+            for (int i = 0; i < 5; ++i) d.push_back(randomVec(rng));
+            setWorldState(*rig->s, R0, v0, p0);
+            addContacts(*rig, d);
+            setWorldState(*rig->s, R0, v0, p0, d);
+            rig->s->set_theta((VectorXd(6) << randomVec(rng, 0.01), randomVec(rng, 0.1)).finished());
+            ASSERT_EQ(rig->s->dim_P(), 6 + 9 + 15);
+            const Vector3d w_raw = randomVec(rng, 2.0), a_raw = randomVec(rng, 5.0);
+            const double dt = 0.01;
+            const MatrixXd Phi_num = numericPhi(*rig->s, w_raw, a_raw, dt);
+            const int n = rig->s->dim_P();
+            const MatrixXd Q0 = propagatedP(*rig->s, MatrixXd::Zero(n, n), w_raw, a_raw, dt);
+            const MatrixXd P = randomSPD(rng, n, 1.0);
+            const MatrixXd P_code = propagatedP(*rig->s, P, w_raw, a_raw, dt) - Q0;
+            const MatrixXd P_num = Phi_num * P * Phi_num.transpose();
+            EXPECT_LT((P_code - P_num).norm() / P_num.norm(), 1e-6) << name(f, e) << " lever=" << lever;
+        }
+    }
+}
+
 // 過程噪聲：IMU frame 的噪聲轉到 base frame，World-RI 要再乘 Ad_X
 TEST(Propagation, ProcessNoiseRotatesWithImuExtrinsics) {
     std::mt19937 rng(20);
