@@ -131,7 +131,9 @@ python3 src/inEKF_mini/src/plot.py
 
 1. **IMU 外參沒進 bias Jacobian**：Φ 的 bias 欄假設 `w = w_raw − b_g`，實際是 `R_ib (w_raw − b_g)`。Cassie 的 `R_ib = diag(1, −1, −1)`，y、z 軸 bias 的修正方向是反的。槓桿臂的向心項對 b_g 的耦合也補上了。
 2. **過程噪聲沒轉到 base frame** (各軸不同的雜訊會轉錯方向)。
-3. **Γ₂、Γ₃ 小角度的相消誤差**：|φ| 在 1e-6 ~ 1e-2 之間 (機器人幾乎靜止時的 ω·dt) Γ₃ 誤差可以到 1e2。改成小角度用級數；bias 耦合項 Ψ 改用 Gauss-Legendre 積分 (舊的閉式解要除以 |ω|⁷)。
+3. **Γ₂、Γ₃ 小角度的相消誤差**：|φ| 在 1e-6 ~ 1e-2 之間 Γ₃ 誤差可以到 1e2。改成小角度用級數；bias 耦合項 Ψ 改用 Gauss-Legendre 積分 (舊的閉式解要除以 |ω|⁷)。
+   **實際影響比 Γ₃ 本身小很多**：Γ₃ 只出現在 Ψ₂ = [a]× Γ₃ᵀ dt³，被 dt³ 壓掉。1 kHz、真實 IMU 雜訊下幾乎看不出來；
+   要到 |ω| ≈ 1e-5 ~ 1e-6 rad/s (例如沒有雜訊的模擬、機器人靜止) P 才會明顯錯 (見下方跟 DRIFT 的比較)。
 4. **Body frame 的位置傳播** dt² 項正負號錯；Body frame 的 Φ bias 欄少一個負號、Body-LI 用了 world 的量。現在一律用 world 量算再轉換。
 5. **新接觸點的共變異數只在 b₃ = −1 時正確** (一般的 b 用錯的係數；`b0` 也漏乘)。改成在配對的誤差座標下推導，必要時轉換。
 6. `reset()`：Body frame 姿態沒轉置、擴增狀態存在時 X 跟 P 維度會對不上、把取樣變異數當成雜訊密度 → 改成 `initialize_from_static_imu()`。
@@ -139,6 +141,22 @@ python3 src/inEKF_mini/src/plot.py
 8. `RobotState` 的 `frame_type` / `error_type` 是參照成員，複製後會指向原物件 → 改成函式。
 9. `correction.h` 沒有前置宣告 `RobotState`，單獨 include 會編不過。
 10. Cassie 範例：腳位置的共變異數用了 toe frame 的 Jacobian 卻當成 pelvis frame。改正後垂直方向變得過度自信，所以加了明確的運動學模型誤差 (`model_error_std`，Cassie 的彈簧與閉鏈不在 URDF 裡)。
+
+## 跟 DRIFT 比較 (2026-12-24)
+
+DRIFT (UMich，`src/ASV_localization`，船用分支，沒有腿部接觸修正) 是同一套 Hartley 2020 數學的另一個實作。
+同樣的狀態 (World-RI、4 個擴增向量、P 27×27)、同樣的 IMU、過程噪聲設 0 (P⁺ = Φ P Φᵀ)，比較傳播一步：
+
+| \|ω\| [rad/s] (dt = 1 ms) | 2 | 1e-2 | 1e-3 | 1e-4 | 1e-5 | 1e-6 | 1e-7 |
+|---|---|---|---|---|---|---|---|
+| P 相對差 (DRIFT vs inekf_mini) | 3e-6 | 3e-6 | 3e-6 | 6e-6 | **0.06** | **0.92** | 4e-6 |
+
+- 正常角速度下兩者一致 (inekf_mini 的 Φ 經有限差分驗證)。
+- DRIFT 的 Γ₃ 用跟舊版相同的閉式解、小角度門檻 1e-10，所以 |ω| ≈ 1e-5 ~ 1e-6 rad/s 時 P 錯 6% ~ 92%；
+  更小時切到小角度分支又正常。真實 IMU 扣掉 bias 後的雜訊約 1e-3 rad/s，很少落在這區；沒有雜訊的模擬靜止時會。
+- DRIFT 的 bias 定義在 body frame (先轉再扣)，所以它沒有舊版 inekf_mini 的「bias Jacobian 漏 R_ib」問題。
+- DRIFT 的重力常數是 9.80 (標準重力 9.80665)，每步均值差 6.7e-6 m/s，會被加速度計 bias 吸收。
+- **速度** (同機器、`-O2`、4 個擴增向量)：propagate inekf_mini 8.0 µs，DRIFT 20.8 µs (Φ P Φᵀ 與 (ΦG) Q (ΦG)ᵀ 都是稠密乘法)。
 
 ## 已知限制
 
