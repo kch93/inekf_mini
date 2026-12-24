@@ -1,142 +1,102 @@
-
 #include "inekf_mini/robot_state.h"
 #include "inekf_mini/correction.h"
 #include "inekf_mini/math/lie_group.hpp"
 
+#include <stdexcept>
+
 namespace inekf {
-void CorrectionBlock::correct(RobotState& state) {
-    int obs_num = obs.size();
-    bool is_left = (frame_type == state.frame_type);
-    double sign = is_left ? 1.0 : -1.0; // is right (-H)
+namespace {
+
+struct Row {
+    const Eigen::Vector3d* outer_ref;
+    const Eigen::Vector3d* data;
+    const Eigen::Matrix3d* noise;
+    int d_col;  // 擴增向量在 X 的欄位 (-1 = 沒有)
+};
+
+// 不變量 EKF 的修正。b = [bR bv bp bd]。
+//   left  (量測 frame = 狀態 frame)：Z = Rᵀ(data − ŷ) − bR·o，H = [−bR[o]×, bv, bp, bd]，雜訊 Rᵀ N R
+//   right (量測 frame ≠ 狀態 frame)：Z = R·data + ŷ − bR·o，H = −[…]，雜訊 R N Rᵀ
+//   其中 ŷ = bv·v + bp·p + bd·d。left 需要 LI 誤差、right 需要 RI 誤差，不同時由 covariance_processing 轉換。
+void invariantUpdate(RobotState& state, FrameType frame_type, const Eigen::Vector4d& b, const std::vector<Row>& rows) {
+    const int m = static_cast<int>(rows.size());
+    if (m == 0) return;
+    const bool is_left = (frame_type == state.frame_type());
+    const double sign = is_left ? 1.0 : -1.0;
+    const int n = state.dim_P();
 
     Eigen::MatrixXd X = state.get_X();
-    Eigen::Matrix3d R = state.get_rotation(); Eigen::Matrix3d Rt = R.transpose();
-    Eigen::MatrixXd v = state.get_velocity();
-    Eigen::MatrixXd p = state.get_position();
+    const Eigen::Matrix3d R = state.get_rotation();
+    const Eigen::Matrix3d Rt = R.transpose();
+    const Eigen::Vector3d v = state.get_velocity();
+    const Eigen::Vector3d p = state.get_position();
 
     Eigen::MatrixXd P = state.get_P();
-    P = state.covariance_processing(P, frame_type, true);
+    state.covariance_processing(P, frame_type, true);
 
-    Eigen::VectorXd  Z  = Eigen::VectorXd::Zero(3*obs_num);
-    Eigen::MatrixXd PHT = Eigen::MatrixXd::Zero(state.dim_P(), 3*obs_num);
-    Eigen::MatrixXd  S  = Eigen::MatrixXd::Zero(3*obs_num, 3*obs_num);
-    int i = 0;
-    for (auto& ob : obs) {
-        // P*HT
-        auto P_R_col = P.block(0, state.P_Xidx(0), state.dim_P(), 3);
-        auto P_v_col = P.block(0, state.P_Xidx(3), state.dim_P(), 3);
-        auto P_p_col = P.block(0, state.P_Xidx(6), state.dim_P(), 3);
-        Eigen::Matrix3d skew_ref = SO3::hat(ob.outer_ref);
-
-        PHT.block(0, 3*i, state.dim_P(), 3) = sign * ( b[0]*P_R_col*skew_ref + b[1]*P_v_col + b[2]*P_p_col);
-        // S = H*P*HT + N_bar
-        auto PHT_R = PHT.block(state.P_Xidx(0), 0, 3, 3*(i+1));
-        auto PHT_v = PHT.block(state.P_Xidx(3), 0, 3, 3*(i+1));
-        auto PHT_p = PHT.block(state.P_Xidx(6), 0, 3, 3*(i+1));
-
-        S.block(3*i,0,3,3*(i+1)) = sign * ( b[0]*skew_ref.transpose()*PHT_R + b[1]*PHT_v + b[2]*PHT_p);
-        S.block(0,3*i,3*i,3) = S.block(3*i,0,3,3*i).transpose();
-        // Z
-        Eigen::Vector3d y_estimated = b[1] * v + b[2] * p;
-        if (is_left) {
-            Z.segment<3>(3*i) = Rt * (ob.data - y_estimated) - b[0]*ob.outer_ref;
-            S.block<3,3>(3*i,3*i) += Rt * ob.noise * R;
-        } else {
-            Z.segment<3>(3*i) = R * ob.data + y_estimated - b[0]*ob.outer_ref;
-            S.block<3,3>(3*i,3*i) += R * ob.noise * Rt;
+    // H 很稀疏：直接組 H (3m × n) 再做矩陣乘法，比手動拼 PHᵀ 清楚
+    Eigen::MatrixXd H = Eigen::MatrixXd::Zero(3 * m, n);
+    Eigen::VectorXd Z(3 * m);
+    Eigen::MatrixXd N = Eigen::MatrixXd::Zero(3 * m, 3 * m);
+    for (int i = 0; i < m; ++i) {
+        const Row& r = rows[i];
+        H.block<3, 3>(3 * i, state.P_Xidx(0)) = -sign * b[0] * SO3::hat(*r.outer_ref);
+        H.block<3, 3>(3 * i, state.P_Xidx(3)) = sign * b[1] * Eigen::Matrix3d::Identity();
+        H.block<3, 3>(3 * i, state.P_Xidx(6)) = sign * b[2] * Eigen::Matrix3d::Identity();
+        Eigen::Vector3d y_est = b[1] * v + b[2] * p;
+        if (r.d_col >= 0) {
+            H.block<3, 3>(3 * i, state.P_Xvecidx(r.d_col)) = sign * b[3] * Eigen::Matrix3d::Identity();
+            y_est += b[3] * state.get_vector(r.d_col);
         }
-        i++;
+        if (is_left) {
+            Z.segment<3>(3 * i) = Rt * (*r.data - y_est) - b[0] * *r.outer_ref;
+            N.block<3, 3>(3 * i, 3 * i) = Rt * *r.noise * R;
+        } else {
+            Z.segment<3>(3 * i) = R * *r.data + y_est - b[0] * *r.outer_ref;
+            N.block<3, 3>(3 * i, 3 * i) = R * *r.noise * Rt;
+        }
     }
-    Eigen::MatrixXd K = S.ldlt().solve(PHT.transpose()).transpose();
-    Eigen::MatrixXd KPHT = K * PHT.transpose();
-    Eigen::MatrixXd P_new = P - KPHT - KPHT.transpose() + K * S * K.transpose();
+    const Eigen::MatrixXd PHT = P * H.transpose();
+    const Eigen::MatrixXd S = H * PHT + N;
+    const Eigen::MatrixXd K = S.ldlt().solve(PHT.transpose()).transpose();
+    // Joseph form：(I − KH) P (I − KH)ᵀ + K N Kᵀ
+    const Eigen::MatrixXd IKH = Eigen::MatrixXd::Identity(n, n) - K * H;
+    Eigen::MatrixXd P_new = IKH * P * IKH.transpose() + K * N * K.transpose();
+    P_new = 0.5 * (P_new + P_new.transpose()).eval();
 
-    Eigen::VectorXd delta = K * Z;
-    Eigen::MatrixXd dX;
-    if (state.bias_estimate_enabled()){ 
-        dX = SEk3::Exp(delta.tail(state.dim_P() - state.dim_theta()));
-        state.set_theta(state.get_theta() + delta.head(state.dim_theta()));
-    } else {
-        dX = SEk3::Exp(delta);
-    }
-    X = is_left? X * dX : dX * X;
+    const Eigen::VectorXd delta = K * Z;
+    const int nt = state.dim_theta();
+    if (nt > 0) state.set_theta(state.get_theta() + delta.head(nt));
+    const Eigen::MatrixXd dX = SEk3::Exp(delta.tail(n - nt));
+    X = is_left ? Eigen::MatrixXd(X * dX) : Eigen::MatrixXd(dX * X);
     state.set_X(X);
     state.set_P(state.covariance_processing(P_new, frame_type, false));
 }
+}  // namespace
 
-void DynamicCorrectionBlock::correct(RobotState& state) { 
-    int block_obs_in_X = 0;
+void CorrectionBlock::correct(RobotState& state) {
+    std::vector<Row> rows;
+    rows.reserve(obs.size());
+    for (const auto& ob : obs) rows.push_back({&ob.outer_ref, &ob.data, &ob.noise, -1});
+    const Eigen::Vector4d b4(b[0], b[1], b[2], 0.0);
+    invariantUpdate(state, frame_type, b4, rows);
+}
+
+void DynamicCorrectionBlock::correct(RobotState& state) {
     bool need_structure_update = false;
+    std::vector<Row> rows;
+    rows.reserve(obs.size());
     for (auto& ob : obs) {
-        bool in_matrix = (*(ob.index_ptr) != -1);
-        if (in_matrix) { block_obs_in_X++; } // 包含false但還在矩陣裡的觀測(利用最後一幀)
-        if ((in_matrix != ob.is_active) && !need_structure_update) { need_structure_update = true; }
+        const int col = *(ob.index_ptr);
+        const bool in_matrix = (col != -1);
+        if (in_matrix != ob.is_active) need_structure_update = true;
+        // 在矩陣裡的觀測都用來修正；要離開的 (is_active = false) 看 use_leaving_obs
+        if (in_matrix && (ob.is_active || use_leaving_obs)) rows.push_back({&ob.outer_ref, &ob.data, &ob.noise, col});
     }
-
-    if (block_obs_in_X > 0){
-        bool is_left = (frame_type == state.frame_type);
-        double sign = is_left ? 1.0 : -1.0; // is right (-H)
-
-        Eigen::MatrixXd X = state.get_X();
-        Eigen::Matrix3d R = state.get_rotation(); Eigen::Matrix3d Rt = R.transpose();
-        Eigen::MatrixXd v = state.get_velocity();
-        Eigen::MatrixXd p = state.get_position();
-
-        Eigen::MatrixXd P = state.get_P();
-        P = state.covariance_processing(P, frame_type, true);
-
-        Eigen::VectorXd  Z  = Eigen::VectorXd::Zero(3*block_obs_in_X);
-        Eigen::MatrixXd PHT = Eigen::MatrixXd::Zero(state.dim_P(), 3*block_obs_in_X);
-        Eigen::MatrixXd  S  = Eigen::MatrixXd::Zero(3*block_obs_in_X, 3*block_obs_in_X);
-        int i = 0;
-        for (auto& ob : obs) {
-            if (*(ob.index_ptr) != -1) { // in matrix
-                // P*HT
-                auto P_R_col = P.block(0, state.P_Xidx(0), state.dim_P(), 3);
-                auto P_v_col = P.block(0, state.P_Xidx(3), state.dim_P(), 3);
-                auto P_p_col = P.block(0, state.P_Xidx(6), state.dim_P(), 3);
-                auto P_d_col = P.block(0, state.P_Xvecidx(*(ob.index_ptr)), state.dim_P(), 3);
-                Eigen::Matrix3d skew_ref = SO3::hat(ob.outer_ref);
-
-                PHT.block(0, 3*i, state.dim_P(), 3) = sign * ( b[0]*P_R_col*skew_ref + b[1]*P_v_col + b[2]*P_p_col + b[3]*P_d_col);
-                // S = H*P*HT + N_bar
-                auto PHT_R = PHT.block(state.P_Xidx(0), 0, 3, 3*(i+1));
-                auto PHT_v = PHT.block(state.P_Xidx(3), 0, 3, 3*(i+1));
-                auto PHT_p = PHT.block(state.P_Xidx(6), 0, 3, 3*(i+1));
-                auto PHT_d = PHT.block(state.P_Xvecidx(*(ob.index_ptr)), 0, 3, 3*(i+1));
-
-                S.block(3*i,0,3,3*(i+1)) = sign * ( b[0]*skew_ref.transpose()*PHT_R + b[1]*PHT_v + b[2]*PHT_p + b[3]*PHT_d);
-                S.block(0,3*i,3*i,3) = S.block(3*i,0,3,3*i).transpose();
-                // Z
-                Eigen::Vector3d y_estimated = b[1] * v + b[2] * p + b[3] * state.get_vector(*(ob.index_ptr));
-                if (is_left) {
-                    Z.segment<3>(3*i) = Rt * (ob.data - y_estimated) - b[0]*ob.outer_ref;
-                    S.block<3,3>(3*i,3*i) += Rt * ob.noise * R;
-                } else {
-                    Z.segment<3>(3*i) = R * ob.data + y_estimated - b[0]*ob.outer_ref;
-                    S.block<3,3>(3*i,3*i) += R * ob.noise * Rt;
-                }
-                i++;
-            }
-        }
-        Eigen::MatrixXd K = S.ldlt().solve(PHT.transpose()).transpose();
-        Eigen::MatrixXd KHP = K * PHT.transpose();
-        Eigen::MatrixXd P_new = P - KHP - KHP.transpose() + K * S * K.transpose();
-
-        Eigen::VectorXd delta = K * Z;
-        Eigen::MatrixXd dX;
-        if (state.bias_estimate_enabled()) {
-            dX = SEk3::Exp(delta.tail(state.dim_P() - state.dim_theta()));
-            state.set_theta(state.get_theta() + delta.head(state.dim_theta()));
-        } else {
-            dX = SEk3::Exp(delta);
-        }
-        X = is_left? X * dX : dX * X;
-        state.set_X(X);
-        state.set_P(state.covariance_processing(P_new, frame_type, false));
-    }
+    invariantUpdate(state, frame_type, b, rows);
     if (b[3] != 0 && need_structure_update) {
+        if (!Registry_) throw std::logic_error("DynamicCorrectionBlock 必須用 CorrectionRegistry::addBlock 建立");
         state.update_structure(Registry_->blocks);
     }
 }
-} // namespace inekf
+}  // namespace inekf

@@ -1,220 +1,149 @@
+// propagation.cpp —— IMU 傳播 (均值 + 共變異數)
+//
+// 假設一個 dt 內 base frame 的角速度 w 與加速度 a 為常數 (零階保持)，這時均值的離散式是精確的：
+//   R⁺ = R Γ0(w dt),  v⁺ = v + (R Γ1 a + g) dt,  p⁺ = p + v dt + (R Γ2 a + g/2) dt²
+// 共變異數用誤差動態的精確離散轉移矩陣 Φ (Hartley et al. 2020, IJRR, "Contact-aided invariant EKF")。
+//
+// Body frame 的狀態是 X_world⁻¹，所以：
+//   Body-LI 的誤差 = −(World-RI 的誤差)，Body-RI 的誤差 = −(World-LI 的誤差)
+// Φ 的 ξ–ξ 區塊相同，ξ–θ (bias) 區塊差一個負號。這裡一律用 world 的量算 Φ，再依 frame 處理。
 #include "inekf_mini/robot_state.h"
 #include "inekf_mini/math/lie_group.hpp"
 
 namespace {
-  struct PropagationTerms {
-      Eigen::Matrix3d G0, G1, G2, G3; // Gamma matrices 
-      Eigen::Matrix3d G0t, G1t, G2t, G3t; // Gamma matrices transposes
-      Eigen::Matrix3d Psi1, Psi2; // bias coupling terms (Psi)
-  };
+using inekf::GammaSO3;
+using inekf::SO3::skew;
 
-  const double TOLERANCE = 1e-6;
+struct PropagationTerms {
+    Eigen::Matrix3d G0, G1, G2;     // Γ_m(w dt)
+    Eigen::Matrix3d G0t, G1t;
+    Eigen::Matrix3d Psi1, Psi2;     // bias 耦合項
+};
 
-  long factorial(int n) {
-      static const long table[] = {1, 1, 2, 6, 24, 120, 720, 5040, 40320};
-      return (n >= 0 && n <= 8) ? table[n] : 1; 
-  }
+// Ψ1 = ∫₀^dt (Γ0(ws) a)^ Γ1(ws) s ds,   Ψ2 = ∫₀^dt (dt − s) (Γ0(ws) a)^ Γ1(ws) s ds
+// (推導：v 對 b_g 的敏感度 = −[v⁺]× R Γ1 dt + R Ψ1，Ψ2 是 Ψ1 再積一次)。
+// 被積函數是解析函數，8 點 Gauss-Legendre 在 |w|·dt ≤ 1 時相對誤差 < 1e-12；
+// 舊版的閉式解要除以 |w|⁷，|w| 很小 (幾乎靜止) 時會相消。
+void computeBiasTerms(const Eigen::Vector3d& w, const Eigen::Vector3d& a, double dt, PropagationTerms& G) {
+    static const double x[8] = {-0.9602898564975363, -0.7966664774136267, -0.5255324099163290, -0.1834346424956498,
+                                 0.1834346424956498,  0.5255324099163290,  0.7966664774136267,  0.9602898564975363};
+    static const double wt[8] = {0.1012285362903763, 0.2223810344533745, 0.3137066458778873, 0.3626837833783620,
+                                 0.3626837833783620, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763};
+    G.Psi1.setZero();
+    G.Psi2.setZero();
+    for (int i = 0; i < 8; ++i) {
+        const double s = 0.5 * dt * (x[i] + 1.0);
+        const double ws = 0.5 * dt * wt[i];
+        const Eigen::Vector3d phi = w * s;
+        const Eigen::Matrix3d f = skew(GammaSO3(phi, 0) * a) * GammaSO3(phi, 1) * s;
+        G.Psi1 += ws * f;
+        G.Psi2 += ws * (dt - s) * f;
+    }
 }
 
-Eigen::Matrix3d inekf::GammaSO3(const Eigen::Vector3d& w, int m) {
-  assert(m >= 0);
-  const double theta = w.norm();
-  const Eigen::Matrix3d I = Eigen::Matrix3d::Identity();
-  const Eigen::Matrix3d A = inekf::SO3::skew(w);
-  const Eigen::Matrix3d A2 = A * A;
-
-  if (theta < TOLERANCE) {
-      return (1.0 / factorial(m)) * I + (1.0 / factorial(m + 1)) * A + (1.0 / factorial(m + 2)) * A2;
-  }
-
-  const double theta2 = theta * theta;
-  const double theta3 = theta2 * theta;
-
-  switch (m) {
-  case 0:
-      return I + (std::sin(theta) / theta) * A + ((1.0 - std::cos(theta)) / theta2) * A2;
-
-  case 1:
-      return I + ((1.0 - std::cos(theta)) / theta2) * A + ((theta - std::sin(theta)) / theta3) * A2;
-
-  case 2:
-      return 0.5 * I + ((theta - std::sin(theta)) / theta3) * A 
-              + (theta2 + 2.0 * std::cos(theta) - 2.0) / (2.0 * theta2 * theta2) * A2;
-
-  default:
-      Eigen::Matrix3d R = I + (std::sin(theta) / theta) * A + ((1.0 - std::cos(theta)) / theta2) * A2;
-      Eigen::Matrix3d S = I;
-      Eigen::Matrix3d Ak = I;
-      long kfact = 1;
-      for (int k = 1; k <= m; ++k) {
-          kfact *= k;
-          Ak *= A;
-          S += (1.0 / kfact) * Ak;
-      }
-      
-      double inv_theta_m = 1.0 / std::pow(theta, m);
-      int sign = ((m / 2) % 2 == 0) ? 1 : -1;
-      if (m % 2 != 0) { // odd
-          sign = (((m + 1) / 2) % 2 == 0) ? 1 : -1;
-          return (1.0 / kfact) * I + (sign * inv_theta_m / theta) * A * (R - S);
-      } else { // even
-          return (1.0 / kfact) * I + (sign * inv_theta_m) * (R - S);
-      }
-  }
+void computePropagationTerms(const Eigen::Vector3d& w, const Eigen::Vector3d& a, double dt, bool bias,
+                             PropagationTerms& G) {
+    const Eigen::Vector3d phi = w * dt;
+    G.G0 = GammaSO3(phi, 0);
+    G.G1 = GammaSO3(phi, 1);
+    G.G2 = GammaSO3(phi, 2);
+    G.G0t = G.G0.transpose();
+    G.G1t = G.G1.transpose();
+    if (bias) computeBiasTerms(w, a, dt, G);
 }
-
-namespace {
-  using namespace inekf;
-  void compute_the_bias_terms(const Eigen::Vector3d& w, const Eigen::Vector3d& a, double dt, PropagationTerms& G) {
-      // Compute the complicated bias terms (Psi)
-      Eigen::Matrix3d ax = SO3::skew(a);
-      Eigen::Matrix3d wx = SO3::skew(w);
-      Eigen::Matrix3d wx2 = wx * wx;
-      double dt2 = dt * dt;
-      double dt3 = dt2 * dt;
-      double theta = w.norm();
-
-      /// TODO: Get better approximation using taylor series when theta < tol
-      if (theta < TOLERANCE) {
-          G.Psi1 = 0.5 * ax * dt2;
-          G.Psi2 = (1.0 / 6.0) * ax * dt3;
-          return;
-      }
-      
-      double theta2 = theta * theta;
-      double theta3 = theta2 * theta;
-      double theta4 = theta3 * theta;
-      double theta5 = theta4 * theta;
-      double theta6 = theta5 * theta;
-      double theta7 = theta6 * theta;
-      double thetadt = theta * dt;
-      double thetadt2 = thetadt * thetadt;
-      double thetadt3 = thetadt2 * thetadt;
-      double sinthetadt = std::sin(thetadt);
-      double costhetadt = std::cos(thetadt);
-      double sin2thetadt = std::sin(2 * thetadt);
-      double cos2thetadt = std::cos(2 * thetadt);
-      double thetadtcosthetadt = thetadt * costhetadt;
-      double thetadtsinthetadt = thetadt * sinthetadt;
-
-      G.Psi1
-          = ax * G.G2t * dt2
-          + ((sinthetadt - thetadtcosthetadt) / (theta3)) * (wx * ax)
-          - ((cos2thetadt - 4 * costhetadt + 3) / (4 * theta4)) * (wx * ax * wx)
-          + ((4 * sinthetadt + sin2thetadt - 4 * thetadtcosthetadt - 2 * thetadt) / (4 * theta5)) * (wx * ax * wx2)
-          + ((thetadt2 - 2 * thetadtsinthetadt - 2 * costhetadt + 2) / (2 * theta4)) * (wx2 * ax)
-          - ((6 * thetadt - 8 * sinthetadt + sin2thetadt) / (4 * theta5)) * (wx2 * ax * wx)
-          + ((2 * thetadt2 - 4 * thetadtsinthetadt - cos2thetadt + 1) / (4 * theta6)) * (wx2 * ax * wx2);
-
-      G.Psi2
-          = ax * G.G3t * dt3
-          - ((thetadtsinthetadt + 2 * costhetadt - 2) / (theta4)) * (wx * ax)
-          - ((6 * thetadt - 8 * sinthetadt + sin2thetadt) / (8 * theta5)) * (wx * ax * wx)
-          - ((2 * thetadt2 + 8 * thetadtsinthetadt + 16 * costhetadt + cos2thetadt - 17) / (8 * theta6)) * (wx * ax * wx2)
-          + ((thetadt3 + 6 * thetadt - 12 * sinthetadt + 6 * thetadtcosthetadt) / (6 * theta5)) * (wx2 * ax)
-          - ((6 * thetadt2 + 16 * costhetadt - cos2thetadt - 15) / (8 * theta6)) * (wx2 * ax * wx)
-          + ((4 * thetadt3 + 6 * thetadt - 24 * sinthetadt - 3 * sin2thetadt + 24 * thetadtcosthetadt) / (24 * theta7)) * (wx2 * ax * wx2);
-  }
-
-  void compute_propagation_terms(const Eigen::Vector3d& w, const Eigen::Vector3d& a, const double dt, PropagationTerms& G){
-      Eigen::Vector3d phi = w * dt;
-      G.G0 = GammaSO3(phi, 0);
-      G.G1 = GammaSO3(phi, 1);
-      G.G2 = GammaSO3(phi, 2);
-      G.G0t = G.G0.transpose();
-      G.G1t = G.G1.transpose();
-      G.G2t = G.G2.transpose();
-      G.G3t = GammaSO3(-phi, 3);
-      compute_the_bias_terms(w, a, dt, G);
-  }
-} // namespace
+}  // namespace
 
 void inekf::RobotState::propagate(const Eigen::Vector3d& w_raw, const Eigen::Vector3d& a_raw, double dt) {
-  // 座標系轉換：將 IMU 數據轉到 Base Frame
-  Eigen::Vector3d w = R_imu_in_base * (w_raw - (bias_estimate_enabled() ? get_bg() : Eigen::Vector3d::Zero()));
-  Eigen::Vector3d a = R_imu_in_base * (a_raw - (bias_estimate_enabled() ? get_ba() : Eigen::Vector3d::Zero()))
-   - w.cross(w.cross(p_imu_in_base));
+  if (!(dt > 0.0)) return;
+  const bool bias = bias_estimate_enabled();
+  const bool body = (frame_internal == FrameType::Body);
 
-  Eigen::Matrix3d R = get_rotation();
-  Eigen::Vector3d v = get_velocity();
-  Eigen::Vector3d p = get_position();
+  // 座標系轉換：將 IMU 數據轉到 Base Frame (槓桿臂：a_base = a_imu − w×(w×r)，忽略角加速度項)
+  const Eigen::Vector3d& r = p_imu_in_base;
+  const Eigen::Vector3d w = R_imu_in_base * (w_raw - get_bg());
+  const Eigen::Vector3d a = R_imu_in_base * (a_raw - get_ba()) - w.cross(w.cross(r));
 
-  Eigen::MatrixXd P = get_P();
-  Eigen::MatrixXd Q_bar = get_Q();
-  
   PropagationTerms G;
-  compute_propagation_terms(w, a, dt, G);
-  double dt2 = dt * dt;
+  computePropagationTerms(w, a, dt, bias, G);
+  const double dt2 = dt * dt;
 
-  // state propagation
-  if (frame_type == FrameType::World) { 
-    // World frame
-    X_.block<3, 3>(0, 0) = R*G.G0;
-    X_.block<3, 1>(0, 3) = v + (R*G.G1*a + g)*dt;
-    X_.block<3, 1>(0, 4) = p + v*dt + (R*G.G2*a + 0.5*g)*dt2;
-  } else { 
-    // Body frame
-    X_.block<3, 3>(0, 0) = G.G0t*R;
-    X_.block<3, 1>(0, 3) = G.G0t*(v - (R*g + G.G1*a)*dt);
-    X_.block<3, 1>(0, 4) = G.G0t*(p + v*dt + (0.5*R*g + G.G2*a)*dt2);
-    for (int i = BASE_DIM_X; i < dim_X(); ++i) {
-      X_.block<3, 1>(0, i) = G.G0t * get_vector(i); // Propagate other states (e.g., landmarks)
-    }
-  }
+  // ---- 均值：一律在 world 算 ----
+  Eigen::MatrixXd Xw = world_X();
+  const Eigen::Matrix3d R = Xw.block<3, 3>(0, 0);   // 傳播前
+  const Eigen::Vector3d v = Xw.block<3, 1>(0, 3);
+  const Eigen::Vector3d p = Xw.block<3, 1>(0, 4);
+  Xw.block<3, 3>(0, 0) = R * G.G0;
+  Xw.block<3, 1>(0, 3) = v + (R * G.G1 * a + g) * dt;
+  Xw.block<3, 1>(0, 4) = p + v * dt + (R * G.G2 * a + 0.5 * g) * dt2;
+  X_ = body ? SEk3::inverse(Xw) : Xw;              // 擴增向量 (接觸點) 在 world 裡不動
 
-  bool A_is_right = false;
-  // process noise preprocessing
-  bool cond1 = (frame_type == FrameType::World && error_type == ErrorType::RightInvariant);
-  bool cond2 = (frame_type == FrameType::Body  && error_type == ErrorType::LeftInvariant);
-  if (cond1 || cond2) {
-    A_is_right = true;
-    Eigen::MatrixXd Adj_X = cond1 ? SEk3::adjoint(X_) : SEk3::adjoint_inv(X_);
-    int dim_xi = dim_P() - DIM_THETA;
-    Q_bar.block(DIM_THETA, DIM_THETA, dim_xi, dim_xi) = Adj_X * Q_bar.block(DIM_THETA, DIM_THETA, dim_xi, dim_xi) * Adj_X.transpose();
-  }
-
-  // state transition matrix
+  // ---- 共變異數 ----
+  // 等價的 world 誤差：World-RI / Body-LI → right；World-LI / Body-RI → left
+  const bool right = (frame_internal == FrameType::World) == (error_internal == ErrorType::RightInvariant);
+  const int dim_xi = dim_P() - DIM_THETA;
   Eigen::MatrixXd Phi = Eigen::MatrixXd::Identity(dim_P(), dim_P());
-  if (A_is_right) {
+  if (right) {
     // Gamma_A0
-    Eigen::Matrix3d gx = SO3::skew(g);
+    const Eigen::Matrix3d gx = skew(g);
     Phi.block<3, 3>(DIM_THETA + 3, DIM_THETA) = gx * dt;
     Phi.block<3, 3>(DIM_THETA + 6, DIM_THETA) = 0.5 * gx * dt2;
     Phi.block<3, 3>(DIM_THETA + 6, DIM_THETA + 3) = Eigen::Matrix3d::Identity() * dt;
-    // Gamma_A1
-    if (bias_estimate_enabled()) {
-      Eigen::Matrix3d RG1dt = R * G.G1 * dt;
-      Phi.block<3, 3>(DIM_THETA, 0) = -RG1dt;                   // Phi_15
-      Phi.block<3, 3>(DIM_THETA + 3, 0) = -SO3::skew(X_.block<3, 1>(0, 3)) * RG1dt + R * G.Psi1;    // Phi_25
-      Phi.block<3, 3>(DIM_THETA + 6, 0) = -SO3::skew(X_.block<3, 1>(0, 4)) * RG1dt + R * G.Psi2;    // Phi_35
-      for (int i = BASE_DIM_X; i < dim_X(); ++i) { 
-        Phi.block<3, 3>(P_Xvecidx(i), 0) = -SO3::skew(X_.block<3, 1>(0, i)) * RG1dt;   // Phi_(3+i)5
+    // Gamma_A1 (假設 w = w_raw − b_g、a = a_raw − b_a；外參與槓桿臂在下面補)
+    if (bias) {
+      const Eigen::Matrix3d RG1dt = R * G.G1 * dt;
+      Phi.block<3, 3>(DIM_THETA, 0) = -RG1dt;                                                   // Phi_15
+      Phi.block<3, 3>(DIM_THETA + 3, 0) = -skew(Xw.block<3, 1>(0, 3)) * RG1dt + R * G.Psi1;     // Phi_25
+      Phi.block<3, 3>(DIM_THETA + 6, 0) = -skew(Xw.block<3, 1>(0, 4)) * RG1dt + R * G.Psi2;     // Phi_35
+      for (int i = BASE_DIM_X; i < dim_X(); ++i) {
+        Phi.block<3, 3>(P_Xvecidx(i), 0) = -skew(Xw.block<3, 1>(0, i)) * RG1dt;                 // Phi_(3+i)5
       }
-      Phi.block<3, 3>(DIM_THETA + 3, 3) = -RG1dt;               // Phi_26
-      Phi.block<3, 3>(DIM_THETA + 6, 3) = -R*G.G2*dt2;          // Phi_36
+      Phi.block<3, 3>(DIM_THETA + 3, 3) = -RG1dt;                                               // Phi_26
+      Phi.block<3, 3>(DIM_THETA + 6, 3) = -R * G.G2 * dt2;                                      // Phi_36
     }
   } else {
     // Gamma_A0
     Phi.block<3, 3>(DIM_THETA, DIM_THETA) = G.G0t;              // Phi_11
     Phi.block<3, 3>(DIM_THETA + 3, DIM_THETA + 3) = G.G0t;      // Phi_22
     Phi.block<3, 3>(DIM_THETA + 6, DIM_THETA + 6) = G.G0t;      // Phi_33
-    for (int i = BASE_DIM_X; i < dim_X(); ++i) { 
+    for (int i = BASE_DIM_X; i < dim_X(); ++i) {
       Phi.block<3, 3>(P_Xvecidx(i), P_Xvecidx(i)) = G.G0t;      // Phi_(3+i)(3+i)
-    }   
-    Phi.block<3, 3>(DIM_THETA + 3, DIM_THETA) = -G.G0t * SO3::skew(G.G1 * a) * dt;     // Phi_21
-    Phi.block<3, 3>(DIM_THETA + 6, DIM_THETA) = -G.G0t * SO3::skew(G.G2 * a) * dt2;    // Phi_31
-    Phi.block<3, 3>(DIM_THETA + 6, DIM_THETA + 3) = G.G0t * dt;                        // Phi_32
+    }
+    Phi.block<3, 3>(DIM_THETA + 3, DIM_THETA) = -G.G0t * skew(G.G1 * a) * dt;     // Phi_21
+    Phi.block<3, 3>(DIM_THETA + 6, DIM_THETA) = -G.G0t * skew(G.G2 * a) * dt2;    // Phi_31
+    Phi.block<3, 3>(DIM_THETA + 6, DIM_THETA + 3) = G.G0t * dt;                   // Phi_32
     // Gamma_A1
-    if (bias_estimate_enabled()) {
+    if (bias) {
       Phi.block<3, 3>(DIM_THETA, 0) = -G.G1t * dt;              // Phi_15
       Phi.block<3, 3>(DIM_THETA + 3, 0) = G.G0t * G.Psi1;       // Phi_25
       Phi.block<3, 3>(DIM_THETA + 6, 0) = G.G0t * G.Psi2;       // Phi_35
       Phi.block<3, 3>(DIM_THETA + 3, 3) = -G.G1t * dt;          // Phi_26
       Phi.block<3, 3>(DIM_THETA + 6, 3) = -G.G0t * G.G2 * dt2;  // Phi_36
     }
-  } 
+  }
+  if (bias) {
+    // 上面的 bias 欄 C_g、C_a 是對「base frame 輸入 w、a 減少一單位」的敏感度。實際上
+    //   w = R_ib (w_raw − b_g)，a = R_ib (a_raw − b_a) − w×(w×r)
+    //   ∂x/∂b_g = C_g R_ib + C_a ([w×r]× + [w]×[r]×) R_ib,   ∂x/∂b_a = C_a R_ib
+    // 舊版漏了 R_ib (Cassie 的 R_ib = diag(1,−1,−1)，y、z 兩軸的 bias Jacobian 正負號是反的)。
+    const Eigen::MatrixXd Cg = Phi.block(DIM_THETA, 0, dim_xi, 3);
+    const Eigen::MatrixXd Ca = Phi.block(DIM_THETA, 3, dim_xi, 3);
+    const Eigen::Matrix3d L = skew(w.cross(r)) + skew(w) * skew(r);
+    const double sgn = body ? -1.0 : 1.0;  // Body frame 的誤差差一個負號
+    Phi.block(DIM_THETA, 0, dim_xi, 3) = sgn * (Cg * R_imu_in_base + Ca * L * R_imu_in_base);
+    Phi.block(DIM_THETA, 3, dim_xi, 3) = sgn * (Ca * R_imu_in_base);
+  }
+
+  // ---- 過程噪聲：IMU frame → base frame；right 誤差再乘 Ad_X ----
+  Eigen::MatrixXd Q_bar = Q_;
+  Q_bar.block<3, 3>(DIM_THETA, DIM_THETA) = R_imu_in_base * Q_.block<3, 3>(DIM_THETA, DIM_THETA) * R_imu_in_base.transpose();
+  Q_bar.block<3, 3>(DIM_THETA + 3, DIM_THETA + 3) =
+      R_imu_in_base * Q_.block<3, 3>(DIM_THETA + 3, DIM_THETA + 3) * R_imu_in_base.transpose();
+  if (right) {
+    const Eigen::MatrixXd Adj_X = SEk3::adjoint(Xw);  // Body-LI：Ad_{X_b⁻¹} = Ad_{X_w}
+    Q_bar.block(DIM_THETA, DIM_THETA, dim_xi, dim_xi) = Adj_X * Q_bar.block(DIM_THETA, DIM_THETA, dim_xi, dim_xi) * Adj_X.transpose();
+  }
+
   // discrete-time covariance update
-  P = Phi * P * Phi.transpose() + Q_bar * dt;
-  P = 0.5 * (P + P.transpose()).eval(); // Ensure symmetry
-  set_P(P);
+  P_ = Phi * P_ * Phi.transpose() + Q_bar * dt;
+  P_ = 0.5 * (P_ + P_.transpose()).eval(); // Ensure symmetry
 }
