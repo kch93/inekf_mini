@@ -279,3 +279,50 @@ TEST(ContactAidedInEKF, PositionAndVelocityMeasurements) {
         EXPECT_LT(filt.velocityCovariance().trace(), Pv0.trace());
     }
 }
+
+// 濾波器可以複製：複製後兩份各自跑同樣的輸入，結果要一樣；改其中一份不影響另一份
+TEST(ContactAidedInEKF, CopyIsIndependent) {
+    ContactAidedInEKF a(2);
+    a.setState(Matrix3d::Identity(), Vector3d::Zero(), Vector3d(0, 0, 0.5));
+    std::vector<ContactMeasurement> cm(2);
+    cm[0].active = cm[1].active = true;
+    cm[0].position = Vector3d(0.1, 0.1, -0.5);
+    cm[1].position = Vector3d(0.1, -0.1, -0.5);
+    a.propagate(Vector3d(0.01, 0, 0), Vector3d(0, 0, 9.8), 0.002);
+    a.correctContacts(cm);
+    ContactAidedInEKF b = a;
+    for (int k = 0; k < 20; ++k) {
+        for (auto* f : {&a, &b}) {
+            f->propagate(Vector3d(0.01, 0.02, 0), Vector3d(0.1, 0, 9.8), 0.002);
+            f->correctContacts(cm);
+        }
+    }
+    EXPECT_EQ(a.state().get_X(), b.state().get_X());
+    EXPECT_EQ(a.state().get_P(), b.state().get_P());
+    cm[0].active = false;
+    b.correctContacts(cm);
+    EXPECT_TRUE(a.contactInState(0));
+    EXPECT_FALSE(b.contactInState(0));
+}
+
+// slot handle：移除後失效，重用同一個 index 時舊 handle 也不會誤認
+TEST(RobotStateSlots, StaleHandleIsRejected) {
+    inekf::RobotState s(inekf::RobotStateConfig(), FrameType::World, ErrorType::RightInvariant);
+    inekf::LinearizedRow row;
+    row.terms.push_back({inekf::HTerm::Target::Position, inekf::Slot(), Matrix3d::Identity()});
+    row.terms.push_back({inekf::HTerm::Target::New, inekf::Slot(), -Matrix3d::Identity()});
+    row.N = Matrix3d::Identity() * 1e-4;
+    const auto s1 = s.augment(Vector3d(1, 0, 0), row, ErrorType::RightInvariant, Matrix3d::Zero());
+    const auto s2 = s.augment(Vector3d(2, 0, 0), row, ErrorType::RightInvariant, Matrix3d::Zero());
+    EXPECT_EQ(s.column(s1), 5);
+    EXPECT_EQ(s.column(s2), 6);
+    s.remove(s1);
+    EXPECT_FALSE(s.contains(s1));
+    EXPECT_EQ(s.column(s2), 5);                       // 最後一欄搬進空位
+    EXPECT_EQ(s.get_vector(5), Vector3d(2, 0, 0));
+    const auto s3 = s.augment(Vector3d(3, 0, 0), row, ErrorType::RightInvariant, Matrix3d::Zero());
+    EXPECT_EQ(s3.index, s1.index);                    // index 重用
+    EXPECT_FALSE(s.contains(s1));                     // 但舊 handle 的 generation 不同
+    EXPECT_THROW(s.column(s1), std::out_of_range);
+    EXPECT_EQ(s.num_vectors(), 2);
+}

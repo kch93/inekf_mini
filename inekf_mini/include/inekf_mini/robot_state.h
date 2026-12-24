@@ -4,7 +4,6 @@
 #include "inekf_mini/types.h"
 
 namespace inekf {
-class DynamicCorrectionBlock;
 
 struct RobotStateConfig {
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW // 確保 Eigen 記憶體對齊安全
@@ -62,6 +61,14 @@ private:
     // IMU 在 Base 框架下的外參，這是為了方便計算 IMU 觀測對 Base 狀態的影響
     Eigen::Matrix3d R_imu_in_base;
     Eigen::Vector3d p_imu_in_base;
+
+    // 擴增向量的 handle 表：slot index → X 的欄位 (-1 = 空)、generation；欄位 → slot index
+    std::vector<int> slot_col_;
+    std::vector<std::uint32_t> slot_gen_;
+    std::vector<int> col_slot_;   // 長度 = 擴增向量數，第 i 個對應 X 第 BASE_DIM_X + i 欄
+    std::vector<int> free_slots_;
+
+    int P_index(const HTerm& t) const;   // HTerm 指向的誤差區塊在 P 的起始索引
 public:
     // read-only access
     FrameType frame_type() const { return frame_internal; }
@@ -82,8 +89,22 @@ public:
     // bias_a = 比力大小跟 |g| 的差 (沿量測方向)。位置與擴增狀態不動。
     void initialize_from_static_imu(const Eigen::Vector3d& mean_gyro, const Eigen::Vector3d& mean_acc);
 
-    // d type 的管理函式 (DynamicCorrectionBlock 自動呼叫)：依各觀測的 is_active 加入 / 移除擴增狀態
-    void update_structure(const std::vector<std::shared_ptr<DynamicCorrectionBlock>>& blocks);
+    // 通用的不變量 EKF 修正：lin 在 lin.error 的誤差座標下線性化 (稀疏 H)。
+    // 誤差定義跟系統不同時自動轉換；更新方式：LI → X̂ Exp(δ)，RI → Exp(δ) X̂。
+    void update(const Linearization& lin);
+
+    // 擴增向量 (例如新的接觸點)：
+    //   mean：新向量在「內部 frame」的初值 (要讓 row 的創新量為 0)
+    //   row ：同一個量測在 lin_error 座標下的線性化，其中恰好一項是 Target::New (H_new 可逆)
+    //   共變異數由 0 = H_base ξ_base + H_new ξ_new + 雜訊 推出：ξ_new = −H_new⁻¹ (H_base ξ_base + 雜訊)
+    //   —— 跟修正用的是同一個線性化，不另外推導。
+    Slot augment(const Eigen::Vector3d& mean, const LinearizedRow& row, ErrorType lin_error,
+                 const Eigen::Matrix3d& process_noise);
+    // 移除擴增向量 (把最後一欄搬進空位，P 剩下的是原本 P 的子矩陣)
+    void remove(Slot slot);
+    bool contains(Slot slot) const;
+    int column(Slot slot) const;   // X 的欄位；不在狀態裡丟例外
+    int num_vectors() const { return static_cast<int>(col_slot_.size()); }
 
     // 把 P 轉到量測需要的誤差定義 (is_pre = true)，或轉回來 (false)。
     // 量測的 frame 跟狀態相同 → 需要 Left-Invariant 誤差；不同 → Right-Invariant。
@@ -129,6 +150,7 @@ public:
     }
     // 單一擴增狀態 (例如接觸點 d) 的過程噪聲 (base frame)，可以每一步改。
     // block->process_noise 只在狀態剛加入時寫一次，這個函式用來覆蓋它。
+    void set_Q_vec(Slot slot, const Eigen::Matrix3d& q) { set_Q_vec(column(slot), q); }
     void set_Q_vec(int col_idx, const Eigen::Matrix3d& q) {
         const int i = P_Xvecidx(col_idx);
         Q_.block<3,3>(i, i) = q;

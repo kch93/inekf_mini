@@ -14,7 +14,7 @@
 //     filter.position(), filter.velocity(), filter.orientation(), ...
 //
 // 內部的 frame / error 組合 (World/Body × RI/LI) 只影響線性化，輸出一律是 world / base frame 的量。
-// 底層的 RobotState、CorrectionBlock 仍然可以用 state() 直接存取，自訂量測照樣可以加。
+// 底層的 RobotState 可以用 state() 直接存取，自訂量測 (CorrectionBlock 或自己組的 Linearization) 照樣可以加。
 
 #include <optional>
 
@@ -46,9 +46,7 @@ public:
     using Config = ContactAidedInEKFConfig;
 
     explicit ContactAidedInEKF(int num_contacts, const Config& config = Config());
-    // 內部的 correction block 存著 registry 的指標 → 不能複製或搬移 (要搬就放進 unique_ptr)
-    ContactAidedInEKF(const ContactAidedInEKF&) = delete;
-    ContactAidedInEKF& operator=(const ContactAidedInEKF&) = delete;
+    // 可以複製 (例如多假設、回溯)：狀態與接觸點的 slot 一起複製
 
     // ---------------- 初始化 ----------------
     // 直接給 world 的姿態 (base → world)、速度、位置
@@ -79,7 +77,7 @@ public:
     // 扣掉 bias、轉到 base frame 的角速度
     Eigen::Vector3d angularVelocity(const Eigen::Vector3d& gyro) const { return state_.base_ang_vel(gyro); }
 
-    int numContacts() const { return static_cast<int>(contacts_->obs.size()); }
+    int numContacts() const { return static_cast<int>(contacts_.obs.size()); }
     bool contactInState(int i) const;
     Eigen::Vector3d contactPosition(int i) const;  // world；不在狀態裡時丟例外
 
@@ -96,15 +94,13 @@ public:
     // ---------------- 低階存取 ----------------
     RobotState& state() { return state_; }
     const RobotState& state() const { return state_; }
-    CorrectionRegistry& registry() { return registry_; }
 
 private:
     void checkFinite();
 
     Config config_;
     RobotState state_;
-    CorrectionRegistry registry_;
-    std::shared_ptr<DynamicCorrectionBlock> contacts_;
+    DynamicCorrectionBlock contacts_;
     bool diverged_ = false;
 };
 

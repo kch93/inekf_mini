@@ -1,6 +1,7 @@
 #include "inekf_mini/robot_state.h"
-#include "inekf_mini/correction.h"
 #include "inekf_mini/math/lie_group.hpp"
+
+#include <stdexcept>
 
 namespace inekf {
 // 預設初始化
@@ -60,136 +61,156 @@ void RobotState::initialize_from_static_imu(const Eigen::Vector3d& mean_gyro, co
     }
 }
 
-// d type 的管理函式，根據修正塊的觀測結果調整矩陣結構
-void RobotState::update_structure(const std::vector<std::shared_ptr<DynamicCorrectionBlock>>& blocks) {
-    int Xobs_num = dim_X() - BASE_DIM_X;
-    std::vector<int*> Xobs_ptrs(Xobs_num, nullptr);
-    std::vector<std::pair<DynamicCorrectionBlock::Observation*, std::shared_ptr<DynamicCorrectionBlock>>> new_obs;
+// ---------------------------------------------------------------------------
+// 擴增向量的 handle
+// ---------------------------------------------------------------------------
+bool RobotState::contains(Slot slot) const {
+    return slot.index >= 0 && slot.index < static_cast<int>(slot_col_.size()) &&
+           slot_gen_[slot.index] == slot.generation && slot_col_[slot.index] >= 0;
+}
 
-    // -------------------------------------------------------------------------
-    // 步驟 1：掃描觀測狀態並分類（Status Scanning & Classification）
-    // -------------------------------------------------------------------------
-    int active_obs_num = 0;
-    for (const auto& block : blocks) {
-        for (auto& ob : block->obs) {
-            if (ob.is_active) {
-                if (*(ob.index_ptr) != -1) { // in_matrix
-                    int ob_in_Xobs_idx = *(ob.index_ptr) - BASE_DIM_X;
-                    Xobs_ptrs[ob_in_Xobs_idx] = ob.index_ptr.get();
-                    active_obs_num++;
-                } else {
-                    new_obs.push_back({&ob, block});
-                }
-            } else {
-                *(ob.index_ptr) = -1;
-            }
+int RobotState::column(Slot slot) const {
+    if (!contains(slot)) throw std::out_of_range("RobotState::column: slot 不在狀態裡 (已移除或無效)");
+    return slot_col_[slot.index];
+}
+
+int RobotState::P_index(const HTerm& t) const {
+    switch (t.target) {
+        case HTerm::Target::Rotation: return P_Xidx(0);
+        case HTerm::Target::Velocity: return P_Xidx(3);
+        case HTerm::Target::Position: return P_Xidx(6);
+        case HTerm::Target::Vector:   return P_Xvecidx(column(t.slot));
+        case HTerm::Target::New:      break;
+    }
+    throw std::invalid_argument("RobotState: Target::New 只能用在 augment()");
+}
+
+// ---------------------------------------------------------------------------
+// 修正
+// ---------------------------------------------------------------------------
+void RobotState::update(const Linearization& lin) {
+    const int m = static_cast<int>(lin.rows.size());
+    if (m == 0) return;
+    const int n = dim_P();
+    const bool left = (lin.error == ErrorType::LeftInvariant);
+    const bool convert = (lin.error != error_internal);
+
+    Eigen::MatrixXd P = P_;
+    if (convert) change_error_type(P, X_, DIM_THETA, left);
+
+    // PHᵀ 與 S：只用到 H 指向的 P 欄塊
+    Eigen::MatrixXd PHT = Eigen::MatrixXd::Zero(n, 3 * m);
+    Eigen::VectorXd Z(3 * m);
+    for (int i = 0; i < m; ++i) {
+        Z.segment<3>(3 * i) = lin.rows[i].z;
+        for (const auto& t : lin.rows[i].terms)
+            PHT.middleCols<3>(3 * i).noalias() += P.middleCols<3>(P_index(t)) * t.H.transpose();
+    }
+    Eigen::MatrixXd S = Eigen::MatrixXd::Zero(3 * m, 3 * m);
+    for (int i = 0; i < m; ++i) {
+        for (const auto& t : lin.rows[i].terms)
+            S.middleRows<3>(3 * i).noalias() += t.H * PHT.middleRows<3>(P_index(t));
+        S.block<3, 3>(3 * i, 3 * i) += lin.rows[i].N;
+    }
+    const Eigen::MatrixXd K = S.ldlt().solve(PHT.transpose()).transpose();
+    // 最佳增益下 Joseph form = P − K (PHᵀ)ᵀ
+    P.noalias() -= K * PHT.transpose();
+    P = 0.5 * (P + P.transpose()).eval();
+
+    const Eigen::VectorXd delta = K * Z;
+    if (DIM_THETA > 0) Theta_ += delta.head(DIM_THETA);
+    const Eigen::MatrixXd dX = SEk3::Exp(delta.tail(n - DIM_THETA));
+    X_ = left ? Eigen::MatrixXd(X_ * dX) : Eigen::MatrixXd(dX * X_);
+    if (convert) change_error_type(P, X_, DIM_THETA, !left);
+    P_ = P;
+}
+
+// ---------------------------------------------------------------------------
+// 擴增 / 移除
+// ---------------------------------------------------------------------------
+Slot RobotState::augment(const Eigen::Vector3d& mean, const LinearizedRow& row, ErrorType lin_error,
+                         const Eigen::Matrix3d& process_noise) {
+    const HTerm* h_new = nullptr;
+    for (const auto& t : row.terms) {
+        if (t.target == HTerm::Target::New) {
+            if (h_new) throw std::invalid_argument("RobotState::augment: 只能有一個 Target::New");
+            h_new = &t;
         }
     }
+    if (!h_new) throw std::invalid_argument("RobotState::augment: 需要一個 Target::New");
+    const Eigen::FullPivLU<Eigen::Matrix3d> lu(h_new->H);
+    if (!lu.isInvertible()) throw std::invalid_argument("RobotState::augment: H_new 不可逆 (量測解不出新向量)");
+    const Eigen::Matrix3d Hinv = lu.inverse();
 
-    // -------------------------------------------------------------------------
-    // 步驟 2：雙指標原地壓縮（In-place Contraction）
-    // -------------------------------------------------------------------------
-    int left = 0;
-    int right = Xobs_num - 1;
-    while (true) {
-        while (left < right && Xobs_ptrs[left] != nullptr) left++; // left 往右走，直到踩到「坑」（nullptr）
-        while (left < right && Xobs_ptrs[right] == nullptr) right--; // right 往左走，直到踩到「活人」（有效指標）
-        if (left >= right) break;
+    // 先決定 slot (之後 P_index 要用到既有的 slot)
+    int idx;
+    if (!free_slots_.empty()) { idx = free_slots_.back(); free_slots_.pop_back(); }
+    else { idx = static_cast<int>(slot_col_.size()); slot_col_.push_back(-1); slot_gen_.push_back(0); }
 
-        int X_target_idx = left  + BASE_DIM_X;  int X_source_idx = right + BASE_DIM_X;
-        int P_target_idx = 3*left  + BASE_DIM_P;  int P_source_idx = 3*right + BASE_DIM_P;
+    // 長出一欄 (X) / 三列三欄 (P、Q)
+    const int n_old = dim_P();
+    const int col = dim_X();
+    X_.conservativeResize(col + 1, col + 1);
+    X_.row(col).setZero();
+    X_.col(col).setZero();
+    X_(col, col) = 1.0;
+    X_.block<3, 1>(0, col) = mean;
+    P_.conservativeResize(n_old + 3, n_old + 3);
+    P_.bottomRows<3>().setZero();
+    P_.rightCols<3>().setZero();
+    Q_.conservativeResize(n_old + 3, n_old + 3);
+    Q_.bottomRows<3>().setZero();
+    Q_.rightCols<3>().setZero();
+    Q_.bottomRightCorner<3, 3>() = process_noise;
+    slot_col_[idx] = col;
+    col_slot_.push_back(idx);
 
-        X_.block<3,1>(0, X_target_idx) = X_.block<3,1>(0, X_source_idx);
-        Eigen::Matrix3d source_diagonal = P_.block<3, 3>(P_source_idx, P_source_idx);
-        P_.block(0, P_target_idx, dim_P(), 3) = P_.block(0, P_source_idx, dim_P(), 3);
-        P_.block(P_target_idx, 0, 3, dim_P()) = P_.block(0, P_source_idx, dim_P(), 3).transpose();
-        P_.block<3, 3>(P_target_idx, P_target_idx) = source_diagonal;
-        Q_.block<3, 3>(P_target_idx, P_target_idx) = Q_.block<3, 3>(P_source_idx, P_source_idx);
-
-        // Xobs_ptrs[left] 已為 -1
-        *(Xobs_ptrs[right]) = X_target_idx;
-        Xobs_ptrs[left] = Xobs_ptrs[right];
-        Xobs_ptrs[right] = nullptr;
-
-        left++;
-        right--;
+    // 在線性化的誤差座標下：ξ_new = F ξ_old + G n，F = −H_new⁻¹ [H_j]，G n 的共變異數 = H_new⁻¹ N H_new⁻ᵀ
+    const bool convert = (lin_error != error_internal);
+    const bool left = (lin_error == ErrorType::LeftInvariant);
+    Eigen::MatrixXd P = P_;
+    if (convert) change_error_type(P, X_, DIM_THETA, left);
+    Eigen::MatrixXd cross = Eigen::MatrixXd::Zero(3, n_old);   // F P_old
+    for (const auto& t : row.terms) {
+        if (t.target == HTerm::Target::New) continue;
+        cross.noalias() -= Hinv * t.H * P.block(P_index(t), 0, 3, n_old);
     }
-
-    // -------------------------------------------------------------------------
-    // 步驟 3：新住客填補或擴張（State Augmentation & Initialization）
-    // -------------------------------------------------------------------------
-    int now_active_X_dim = BASE_DIM_X + active_obs_num;
-    int now_active_P_dim = BASE_DIM_P + 3*active_obs_num;
-
-    int new_obs_size = new_obs.size();
-    int required_X_dim = now_active_X_dim + new_obs_size;
-    int required_P_dim = now_active_P_dim + 3*new_obs_size;
-
-    if (required_X_dim != dim_X()){
-        X_.conservativeResize(required_X_dim, required_X_dim);
-        P_.conservativeResize(required_P_dim, required_P_dim);
-        Q_.conservativeResize(required_P_dim, required_P_dim);
+    Eigen::Matrix3d self = Hinv * row.N * Hinv.transpose();      // F P_old Fᵀ + G N Gᵀ
+    for (const auto& t : row.terms) {
+        if (t.target == HTerm::Target::New) continue;
+        self.noalias() -= Hinv * t.H * cross.middleCols<3>(P_index(t)).transpose();
     }
-    if (new_obs_size > 0) {
-        X_.block(0, now_active_X_dim, required_X_dim, new_obs_size).setZero();
-        X_.block(now_active_X_dim, 0, new_obs_size, required_X_dim).setZero();
-        X_.block(now_active_X_dim, now_active_X_dim, new_obs_size, new_obs_size).setIdentity();
-        P_.block(0, now_active_P_dim, required_P_dim, 3*new_obs_size).setZero();
-        P_.block(now_active_P_dim, 0, 3*new_obs_size, required_P_dim).setZero();
-        Q_.block(0, now_active_P_dim, required_P_dim, 3*new_obs_size).setZero();
-        Q_.block(now_active_P_dim, 0, 3*new_obs_size, required_P_dim).setZero();
+    P.block(n_old, 0, 3, n_old) = cross;
+    P.block(0, n_old, n_old, 3) = cross.transpose();
+    P.bottomRightCorner<3, 3>() = 0.5 * (self + self.transpose());
+    if (convert) change_error_type(P, X_, DIM_THETA, !left);
+    P_ = P;
+    return Slot{idx, slot_gen_[idx]};
+}
+
+void RobotState::remove(Slot slot) {
+    const int col = column(slot);
+    const int last = dim_X() - 1;
+    if (col != last) {  // 最後一欄搬進空位
+        const int pc = P_Xvecidx(col), pl = P_Xvecidx(last);
+        X_.block<3, 1>(0, col) = X_.block<3, 1>(0, last);
+        const Eigen::Matrix3d diag = P_.block<3, 3>(pl, pl);
+        const Eigen::MatrixXd colblk = P_.middleCols<3>(pl);
+        P_.middleCols<3>(pc) = colblk;
+        P_.middleRows<3>(pc) = colblk.transpose();
+        P_.block<3, 3>(pc, pc) = diag;
+        Q_.block<3, 3>(pc, pc) = Q_.block<3, 3>(pl, pl);
+        const int moved = col_slot_.back();
+        slot_col_[moved] = col;
+        col_slot_[col - BASE_DIM_X] = moved;
     }
-
-    // 把新住客依序填入尾端。
-    // 量測模型 (CorrectionBlock 的說明)：
-    //   left  (量測 frame = 狀態 frame)：data = b0·R·o + b1·v + b2·p + b3·d
-    //   right (量測 frame ≠ 狀態 frame)：data = Rᵀ (b0·o − b1·v − b2·p − b3·d)
-    // 解出 d 當初值；誤差在「配對」的座標 (left ↔ LI、right ↔ RI) 下是線性的：
-    //   ξ_d = F ξ_base + G n,  F = −(1/b3)[−b0[o]×, b1·I, b2·I],  G n 的共變異數 = T N Tᵀ / b3²
-    //   (T = Rᵀ (left) 或 R (right))。系統誤差跟配對的不同時，先轉過去、擴增完再轉回來。
-    for (const auto& new_ob : new_obs) {
-        const auto& ob = new_ob.first;
-        const auto& block = new_ob.second;
-        const int col = now_active_X_dim;
-        const int pidx = now_active_P_dim;
-        *(ob->index_ptr) = col;
-
-        const Eigen::Matrix3d R = get_rotation();
-        const Eigen::Vector3d v = get_velocity();
-        const Eigen::Vector3d p = get_position();
-        const Eigen::Vector4d& b = block->b;
-        const bool is_left = (block->frame_type == frame_internal);
-
-        // 均值
-        const Eigen::Vector3d rhs = is_left ? Eigen::Vector3d(ob->data - b[0] * R * ob->outer_ref)
-                                            : Eigen::Vector3d(b[0] * ob->outer_ref - R * ob->data);
-        X_.block<3,1>(0, col) = (rhs - b[1] * v - b[2] * p) / b[3];
-
-        // 共變異數：只動到目前為止的子矩陣 (後面還沒加的新住客不影響)
-        const int n = pidx + 3;
-        const Eigen::MatrixXd X_sub = X_.topLeftCorner(col + 1, col + 1);
-        Eigen::MatrixXd P_sub = P_.topLeftCorner(n, n);
-        const bool matched = (is_left == (error_internal == ErrorType::LeftInvariant));
-        if (!matched) change_error_type(P_sub, X_sub, DIM_THETA, is_left);
-
-        Eigen::MatrixXd F = Eigen::MatrixXd::Zero(3, pidx);
-        F.block<3, 3>(0, P_Xidx(0)) = (b[0] / b[3]) * SO3::hat(ob->outer_ref);
-        F.block<3, 3>(0, P_Xidx(3)) = -(b[1] / b[3]) * Eigen::Matrix3d::Identity();
-        F.block<3, 3>(0, P_Xidx(6)) = -(b[2] / b[3]) * Eigen::Matrix3d::Identity();
-        const Eigen::Matrix3d T = is_left ? Eigen::Matrix3d(R.transpose()) : R;
-
-        const Eigen::MatrixXd cross = F * P_sub.topLeftCorner(pidx, pidx);  // 3 × pidx
-        P_sub.block(pidx, 0, 3, pidx) = cross;
-        P_sub.block(0, pidx, pidx, 3) = cross.transpose();
-        P_sub.block<3, 3>(pidx, pidx) = cross * F.transpose() + T * ob->noise * T.transpose() / (b[3] * b[3]);
-
-        if (!matched) change_error_type(P_sub, X_sub, DIM_THETA, !is_left);
-        P_.topLeftCorner(n, n) = P_sub;
-        Q_.block<3, 3>(pidx, pidx) = block->process_noise;
-
-        now_active_X_dim++;
-        now_active_P_dim += 3;
-    }
+    col_slot_.pop_back();
+    X_.conservativeResize(last, last);
+    P_.conservativeResize(dim_P() - 3, dim_P() - 3);
+    Q_.conservativeResize(Q_.rows() - 3, Q_.rows() - 3);
+    slot_col_[slot.index] = -1;
+    ++slot_gen_[slot.index];
+    free_slots_.push_back(slot.index);
 }
 
 void RobotState::change_error_type(Eigen::MatrixXd& P_ref, const Eigen::MatrixXd& X, int dim_theta, bool to_left) {

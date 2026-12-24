@@ -34,9 +34,13 @@ struct LegBlock : inekf::DynamicCorrectionBlock {
     }
 };
 
+// 觀測對應的 d 在 X 的欄位 (-1 = 不在狀態裡)
+int colOf(const RobotState& s, const inekf::DynamicCorrectionBlock::Observation& ob) {
+    return s.contains(ob.slot) ? s.column(ob.slot) : -1;
+}
+
 struct Rig {
     std::unique_ptr<RobotState> s;
-    inekf::CorrectionRegistry reg;
     std::shared_ptr<LegBlock> leg;
 };
 
@@ -89,7 +93,7 @@ std::unique_ptr<Rig> makeRig(const inekf::RobotStateConfig& c, FrameType f, Erro
                              double scale = 1.0) {
     auto rig = std::make_unique<Rig>();
     rig->s = std::make_unique<RobotState>(c, f, e);
-    rig->leg = rig->reg.addBlock<LegBlock>(n_legs, scale);
+    rig->leg = std::make_shared<LegBlock>(n_legs, scale);
     return rig;
 }
 
@@ -513,7 +517,7 @@ TEST_P(AugmentTest, CovarianceMatchesFiniteDifference) {
     rig->leg->obs[0].data = scale * R0.transpose() * (d0 - p0);
     rig->leg->correct(*rig->s);
     ASSERT_EQ(rig->s->dim_P(), n + 3);
-    const int col = *ob.index_ptr;
+    const int col = colOf(*rig->s, ob);
     ASSERT_EQ(col, 6);
 
     // 新 d 的均值
@@ -597,8 +601,7 @@ TEST_P(GeneralAugmentTest, CovarianceMatchesFiniteDifference) {
     std::mt19937 rng(60 + 10 * cfg_idx + b_idx);
     auto c = makeConfig(rng, false);
     RobotState s(c, f, e);
-    inekf::CorrectionRegistry reg;
-    auto blk = reg.addBlock<GenBlock>(bb, bf, 2);
+    auto blk = std::make_shared<GenBlock>(bb, bf, 2);
 
     const Matrix3d R0 = randomRotation(rng);
     const Vector3d v0 = randomVec(rng), p0 = randomVec(rng);
@@ -619,8 +622,8 @@ TEST_P(GeneralAugmentTest, CovarianceMatchesFiniteDifference) {
     }
     blk->correct(s);  // 沒有已在狀態裡的觀測 → 只做擴增
     ASSERT_EQ(s.dim_P(), n + 6);
-    ASSERT_EQ(*blk->obs[0].index_ptr, 5);
-    ASSERT_EQ(*blk->obs[1].index_ptr, 6);
+    ASSERT_EQ(colOf(s, blk->obs[0]), 5);
+    ASSERT_EQ(colOf(s, blk->obs[1]), 6);
 
     auto dNew = [&](const MatrixXd& Xw, const Vector3d& yy, const Vector3d& oo) -> Vector3d {
         const Matrix3d R = Xw.block<3, 3>(0, 0);
@@ -703,8 +706,8 @@ TEST(Structure, RemovingContactKeepsSubmatrix) {
             for (size_t j = 0; j < keep.size(); ++j) P_sub(i, j) = P0(keep[i], keep[j]);
         EXPECT_LT((rig->s->get_P() - P_sub).norm() / P_sub.norm(), 1e-6) << name(f, e);
         // d2 的欄位要搬到 5 + 1 = 6
-        EXPECT_EQ(*rig->leg->obs[2].index_ptr, 6);
-        EXPECT_EQ(*rig->leg->obs[1].index_ptr, -1);
+        EXPECT_EQ(colOf(*rig->s, rig->leg->obs[2]), 6);
+        EXPECT_EQ(colOf(*rig->s, rig->leg->obs[1]), -1);
         EXPECT_LT((worldX(*rig->s).col(6).head<3>() - d[2]).norm(), 1e-6) << name(f, e);
     }
 }

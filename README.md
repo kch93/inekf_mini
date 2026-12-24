@@ -62,8 +62,20 @@ target_link_libraries(my_node inEKF_mini::inekf_mini)
 
 ## 低階 API
 
-`RobotState` (狀態 + 傳播)、`CorrectionBlock` (固定維度的量測)、`DynamicCorrectionBlock` (會增減狀態的量測，例如接觸點)。
-`ContactAidedInEKF` 就是用這些組出來的，自訂量測可以直接用 `filter.state()` 搭配自己的 block。
+分兩層，核心只有 `RobotState`：
+
+| | 負責 |
+|---|---|
+| `RobotState` | 狀態、傳播、**通用修正** `update(Linearization)`、**擴增 / 移除** `augment()` / `remove()` (用 `Slot` handle 管理擴增向量) |
+| `Linearization` | 量測在誤差座標下的稀疏線性化：每列是幾個 `{目標 (R / v / p / 某個 Slot / 新向量), 3×3 H}` + 創新量 + 雜訊 |
+| `CorrectionBlock` / `DynamicCorrectionBlock` | 把 b 形式的量測轉成 `Linearization` (`linearizeB`)；後者每個觀測自己記得它的 `Slot` |
+
+設計上的兩個重點：
+
+- **擴增跟修正共用同一個線性化**：新向量的共變異數直接由 `0 = H_base ξ + H_new ξ_new + 雜訊` 解出
+  (`ξ_new = −H_new⁻¹(H_base ξ + 雜訊)`)，不另外推導。不是 b 形式的量測，自己組 `Linearization` 就能修正和擴增。
+- **沒有 registry、沒有指標**：擴增向量的欄位由 `RobotState` 的 slot 表管理，欄位搬動時 handle 不變，
+  移除後舊 handle 失效 (generation)。所以 block 互相獨立，`RobotState` 與 `ContactAidedInEKF` 都可以複製。
 
 量測模型 (`o` = `outer_ref`，`b` = block 的係數)：
 
@@ -92,6 +104,10 @@ colcon build --base-paths src --packages-select inEKF_mini
 
 `test_contact_aided_inekf`：模擬帶 IMU 雜訊、bias 隨機遊走、對角步態接觸的軌跡，四種組合各跑 16 次，
 base 狀態 (15 維) 的平均 NEES ≈ 13.3 (期望 15，略保守是因為濾波器假設接觸點會微滑)。
+
+### 速度
+
+World-RI、`-O3`，一步 = propagate + correct：2 個接觸 6.9 µs、4 個接觸 11.2 µs (檢驗前的原始版本是 7.7 / 12.8 µs)。
 
 ### Cassie 離線資料 (10 s，2 kHz)
 
