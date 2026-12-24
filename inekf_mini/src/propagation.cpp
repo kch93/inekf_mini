@@ -3,6 +3,7 @@
 // 假設一個 dt 內 base frame 的角速度 w 與加速度 a 為常數 (零階保持)，這時均值的離散式是精確的：
 //   R⁺ = R Γ0(w dt),  v⁺ = v + (R Γ1 a + g) dt,  p⁺ = p + v dt + (R Γ2 a + g/2) dt²
 // 共變異數用誤差動態的精確離散轉移矩陣 Φ (Hartley et al. 2020, IJRR, "Contact-aided invariant EKF")。
+// 致謝：Lie 群基礎與傳播式的寫法參考自 University of Michigan 的 DRIFT (MIT License)。
 //
 // Body frame 的狀態是 X_world⁻¹，所以：
 //   Body-LI 的誤差 = −(World-RI 的誤差)，Body-RI 的誤差 = −(World-LI 的誤差)
