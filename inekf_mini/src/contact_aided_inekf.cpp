@@ -10,9 +10,8 @@ namespace inekf {
 ContactAidedInEKF::ContactAidedInEKF(int num_contacts, const Config& config)
     : config_(config), state_(config.state, config.frame, config.error) {
     if (num_contacts < 0) throw std::invalid_argument("ContactAidedInEKF: num_contacts 不能是負的");
-    // 接觸點量測：data = R_wbᵀ (d − p) (base frame)，b = [0 0 1 −1]
-    contacts_.b << 0.0, 0.0, 1.0, -1.0;
-    contacts_.frame_type = FrameType::Body;
+    // 接觸點量測：data = R_wbᵀ (d − p) (base frame)
+    contacts_.setModel(FrameType::Body, 0, 0, -1, 1);
     contacts_.process_noise = Eigen::Matrix3d::Identity() * config.contact_velocity_std * config.contact_velocity_std;
     contacts_.use_leaving_obs = config.correct_on_contact_release;
     contacts_.obs.resize(num_contacts);
@@ -65,8 +64,7 @@ void ContactAidedInEKF::correctContacts(const std::vector<ContactMeasurement>& c
 void ContactAidedInEKF::correctPosition(const Eigen::Vector3d& p_world, const Eigen::Matrix3d& cov_world) {
     if (diverged_) return;
     CorrectionBlock blk;
-    blk.frame_type = FrameType::World;
-    blk.b << 0, 0, 1;  // world 狀態：y = p (left)；body 狀態：y = −R_bᵀ p_b (right)
+    blk.setModel(FrameType::World, 0, 0, 1);  // y = p
     blk.obs.resize(1);
     blk.obs[0].data = p_world;
     blk.obs[0].noise = cov_world;
@@ -77,8 +75,7 @@ void ContactAidedInEKF::correctPosition(const Eigen::Vector3d& p_world, const Ei
 void ContactAidedInEKF::correctBodyVelocity(const Eigen::Vector3d& v_base, const Eigen::Matrix3d& cov_base) {
     if (diverged_) return;
     CorrectionBlock blk;
-    blk.frame_type = FrameType::Body;
-    blk.b << 0, -1, 0;  // world 狀態：y = Rᵀ v (right)；body 狀態：y = −v_b (left)
+    blk.setModel(FrameType::Body, 0, 1, 0);  // y = Rᵀ v
     blk.obs.resize(1);
     blk.obs[0].data = v_base;
     blk.obs[0].noise = cov_base;

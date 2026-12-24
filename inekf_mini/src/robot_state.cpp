@@ -2,6 +2,7 @@
 #include "inekf_mini/math/lie_group.hpp"
 
 #include <stdexcept>
+#include <string>
 
 namespace inekf {
 // 預設初始化
@@ -34,6 +35,26 @@ RobotState::RobotState(const RobotStateConfig& config, FrameType f_type, ErrorTy
 
     Q_.block<3, 3>(DIM_THETA, DIM_THETA)         = Eigen::Matrix3d::Identity() * std::pow(config_.gyro_noise_std, 2);
     Q_.block<3, 3>(DIM_THETA + 3, DIM_THETA + 3) = Eigen::Matrix3d::Identity() * std::pow(config_.accel_noise_std, 2);
+}
+
+void RobotState::set_theta(const Eigen::VectorXd& theta) {
+    if (theta.size() != Theta_.size())
+        throw std::invalid_argument("RobotState::set_theta: 維度 " + std::to_string(theta.size()) + "，應為 " +
+                                    std::to_string(Theta_.size()));
+    Theta_ = theta;
+}
+void RobotState::set_X(const Eigen::MatrixXd& X) {
+    if (X.rows() != X_.rows() || X.cols() != X_.cols())
+        throw std::invalid_argument("RobotState::set_X: 維度 " + std::to_string(X.rows()) + "×" + std::to_string(X.cols()) +
+                                    "，應為 " + std::to_string(X_.rows()) + "×" + std::to_string(X_.cols()) +
+                                    " (增減擴增向量請用 augment / remove)");
+    X_ = X;
+}
+void RobotState::set_P(const Eigen::MatrixXd& P) {
+    if (P.rows() != P_.rows() || P.cols() != P_.cols())
+        throw std::invalid_argument("RobotState::set_P: 維度 " + std::to_string(P.rows()) + "×" + std::to_string(P.cols()) +
+                                    "，應為 " + std::to_string(P_.rows()) + "×" + std::to_string(P_.cols()));
+    P_ = P;
 }
 
 Eigen::MatrixXd RobotState::world_X() const {

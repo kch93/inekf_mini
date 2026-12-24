@@ -7,6 +7,24 @@
 
 namespace inekf {
 
+// setModel 的係數 → b：Body 量測是 X⁻¹ b 的形式，X⁻¹ 的平移欄帶負號，所以 v、p、d 要反號
+namespace {
+Eigen::Vector4d modelToB(FrameType frame, double ref, double v, double p, double d) {
+    const double s = (frame == FrameType::Body) ? -1.0 : 1.0;
+    return Eigen::Vector4d(ref, s * v, s * p, s * d);
+}
+}  // namespace
+
+void CorrectionBlock::setModel(FrameType frame, double ref, double v, double p) {
+    frame_type = frame;
+    b = modelToB(frame, ref, v, p, 0.0).head<3>();
+}
+
+void DynamicCorrectionBlock::setModel(FrameType frame, double ref, double v, double p, double d) {
+    frame_type = frame;
+    b = modelToB(frame, ref, v, p, d);
+}
+
 ErrorType requiredError(const RobotState& state, FrameType frame_type) {
     return frame_type == state.frame_type() ? ErrorType::LeftInvariant : ErrorType::RightInvariant;
 }

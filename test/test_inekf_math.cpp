@@ -394,15 +394,12 @@ void applyMeasurement(Rig& rig, const Measurement& m, const Vector3d& mag_ref) {
     blk.obs.resize(1);
     blk.obs[0].data = m.y[0];
     blk.obs[0].noise = m.N;
-    if (m.kind == Measurement::Gps) {  // y = p_w (world)：X b，b = [0 0 1]
-        blk.frame_type = FrameType::World;
-        blk.b << 0, 0, 1;
-    } else if (m.kind == Measurement::BodyVel) {  // y = R_wᵀ v_w (body)：X⁻¹ b，b = [0 −1 0]
-        blk.frame_type = FrameType::Body;
-        blk.b << 0, -1, 0;
-    } else {  // y = R_wᵀ m (body)：X⁻¹ [m; 0 0]
-        blk.frame_type = FrameType::Body;
-        blk.b << 1, 0, 0;
+    if (m.kind == Measurement::Gps) {  // y = p_w
+        blk.setModel(FrameType::World, 0, 0, 1);
+    } else if (m.kind == Measurement::BodyVel) {  // y = R_wᵀ v_w
+        blk.setModel(FrameType::Body, 0, 1, 0);
+    } else {  // y = R_wᵀ m
+        blk.setModel(FrameType::Body, 1, 0, 0);
         blk.obs[0].outer_ref = mag_ref;
     }
     blk.correct(s);
@@ -702,6 +699,31 @@ TEST_P(GeneralAugmentTest, CovarianceMatchesFiniteDifference) {
 
 INSTANTIATE_TEST_SUITE_P(AllConfigs, GeneralAugmentTest,
                          ::testing::Combine(::testing::Values(0, 1, 2, 3), ::testing::Range(0, 7), ::testing::Bool()));
+
+// setModel 是 b 的直觀寫法：係數 = 量測式本身。跟手填的 b 等價 (World 不變號、Body 的 v / p / d 反號)
+TEST(Correction, SetModelMatchesRawB) {
+    inekf::CorrectionBlock pos, vel, dir;
+    pos.setModel(FrameType::World, 0, 0, 1);
+    vel.setModel(FrameType::Body, 0, 1, 0);
+    dir.setModel(FrameType::Body, 1, 0, 0);
+    EXPECT_EQ(pos.b, Vector3d(0, 0, 1));
+    EXPECT_EQ(vel.b, Vector3d(0, -1, 0));
+    EXPECT_EQ(dir.b, Vector3d(1, 0, 0));
+    inekf::DynamicCorrectionBlock leg;
+    leg.setModel(FrameType::Body, 0, 0, -1, 1);
+    EXPECT_EQ(leg.b, Eigen::Vector4d(0, 0, 1, -1));
+    EXPECT_EQ(leg.frame_type, FrameType::Body);
+}
+
+// set_X / set_P / set_theta 的維度不對就丟例外 (以前在 Release 下是無聲的記憶體錯誤)
+TEST(Structure, SettersCheckDimensions) {
+    RobotState s(inekf::RobotStateConfig(), FrameType::World, ErrorType::RightInvariant);
+    EXPECT_THROW(s.set_X(MatrixXd::Identity(6, 6)), std::invalid_argument);
+    EXPECT_THROW(s.set_P(MatrixXd::Identity(18, 18)), std::invalid_argument);
+    EXPECT_THROW(s.set_theta(VectorXd::Zero(3)), std::invalid_argument);
+    EXPECT_NO_THROW(s.set_X(MatrixXd::Identity(5, 5)));
+    EXPECT_NO_THROW(s.set_P(MatrixXd::Identity(15, 15)));
+}
 
 // ---------------------------------------------------------------------------
 // 6. 狀態縮減

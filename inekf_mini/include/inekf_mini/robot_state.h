@@ -140,9 +140,10 @@ public:
     void set_position(const Eigen::Vector3d& p) { X_.block<3, 1>(0, 4) = p; }
     void set_vector(int col_idx, const Eigen::Vector3d& vec) { X_.block<3, 1>(0, col_idx) = vec; }
 
-    void set_theta(const Eigen::VectorXd& theta) { Theta_ = theta; }
-    void set_X(const Eigen::MatrixXd& X) { X_ = X; }
-    void set_P(const Eigen::MatrixXd& P) { P_ = P; }
+    // 維度必須跟目前的狀態一樣 (增減擴增向量請用 augment / remove)，否則丟 std::invalid_argument
+    void set_theta(const Eigen::VectorXd& theta);
+    void set_X(const Eigen::MatrixXd& X);
+    void set_P(const Eigen::MatrixXd& P);
     // IMU 白噪聲的功率譜密度 (密度², IMU frame)
     void set_Q_imu(const Eigen::Vector3d& gyro_var, const Eigen::Vector3d& accel_var) {
         Q_.block<3,3>(DIM_THETA, DIM_THETA) = gyro_var.asDiagonal();

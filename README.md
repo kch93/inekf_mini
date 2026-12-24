@@ -57,8 +57,17 @@ target_link_libraries(my_node inEKF_mini::inekf_mini)
 | Right-Invariant 誤差 | `X = Exp(ξ) X̂` |
 | Left-Invariant 誤差 | `X = X̂ Exp(ξ)` |
 | bias | `θ = [b_g; b_a]`，IMU frame，誤差 `θ = θ̂ + δθ` |
-| P 的排列 | `[δθ (有估 bias 才有 6 維); ξ_R; ξ_v; ξ_p; ξ_d1; …]` |
-| IMU 雜訊 | `RobotStateConfig::*_std` 是連續時間的密度 (不是每個取樣的標準差) |
+| P 的排列 | `[δθ (有估 bias 才有 6 維); ξ_R; ξ_v; ξ_p; ξ_d1; …]` (見下) |
+| IMU 雜訊 | `RobotStateConfig::*_noise_std` / `*_bias_std` 是**連續時間的密度** [單位/√Hz]，不是每個取樣的標準差：σ_取樣 = 密度 / √dt |
+
+P 的排列 (bias 在最前面) 是刻意的：擴增向量 (接觸點) 永遠接在尾端，加入 / 移除都只動最後幾列欄，
+bias 與基本狀態的索引固定不變。DRIFT 等實作把 bias 放最後，每次擴增都要把 bias 的列欄往後搬。
+
+```
+         θ (6)    ξ_R  ξ_v  ξ_p    ξ_d1  ξ_d2 …        X (World)          X (Body) = X_world⁻¹
+P =  [  b_g b_a | R    v    p   |  d1    d2   … ]      [R  v  p  d1 …]    [Rᵀ  −Rᵀv  −Rᵀp  −Rᵀd1 …]
+         固定       固定 (基本)    ← 擴增向量，接在尾端    [0  I          ]    [0    I               ]
+```
 
 ## 低階 API
 
@@ -77,15 +86,23 @@ target_link_libraries(my_node inEKF_mini::inekf_mini)
 - **沒有 registry、沒有指標**：擴增向量的欄位由 `RobotState` 的 slot 表管理，欄位搬動時 handle 不變，
   移除後舊 handle 失效 (generation)。所以 block 互相獨立，`RobotState` 與 `ContactAidedInEKF` 都可以複製。
 
-量測模型 (`o` = `outer_ref`，`b` = block 的係數)：
+量測模型用 `setModel(frame, ref, v, p, d)` 設定，係數就是量測式本身 (v、p、d 都是 world 的量，`o` = `outer_ref`)：
 
-| 量測 frame 跟狀態 frame | 觀測形式 | data |
-|---|---|---|
-| 相同 (left-invariant 觀測) | `Y = X b` | `b0·R·o + b1·v + b2·p + b3·d` |
-| 不同 (right-invariant 觀測) | `Y = X⁻¹ b` | `Rᵀ (b0·o − b1·v − b2·p − b3·d)` |
+```
+data = 在 frame 下表示的 ( ref·o + v·v + p·p + d·d )
+  frame = World：data 就是括號裡的 world 向量，o 是固定在機身上的向量 (以 R·o 出現)
+  frame = Body ：data = Rᵀ(括號)，o 是固定在 world 的向量
+```
 
-常見例子 (World 狀態)：位置 `p` → frame World、`b = [0 0 1]`；base 速度 `Rᵀv` → frame Body、`b = [0 −1 0]`；
-方向向量 `Rᵀm` → frame Body、`b = [1 0 0]`、`o = m`；接觸點 `Rᵀ(d − p)` → frame Body、`b = [0 0 1 −1]`。
+| 量測 | 寫法 |
+|---|---|
+| 位置 `p` (mocap / GNSS) | `setModel(World, 0, 0, 1)` |
+| base frame 的速度 `Rᵀv` | `setModel(Body, 0, 1, 0)` |
+| base frame 的方向向量 `Rᵀm` (磁力計) | `setModel(Body, 1, 0, 0)`，`obs.outer_ref = m` |
+| 接觸點相對位置 `Rᵀ(d − p)` | `setModel(Body, 0, 0, -1, 1)` (DynamicCorrectionBlock) |
+
+不管狀態存 World 還是 Body，同一個設定的物理意義都一樣。內部的 `b` 係數是不變量觀測的原始形式
+(`Y = X b` 或 `Y = X⁻¹ b`；Body 量測的 v、p、d 係數跟 setModel 差一個負號)，直接填 `b` 也還可以用。
 
 ## 驗證
 
