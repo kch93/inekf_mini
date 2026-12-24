@@ -1,3 +1,5 @@
+// Contact-Aided Proprioceptive Estimation
+
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
@@ -13,95 +15,22 @@
 #include <pinocchio/algorithm/kinematics.hpp>
 #include <pinocchio/algorithm/frames.hpp>
 
-using namespace inekf;
+#include "inEKF_mini/cassie_kinematics_block.h"
 
-// ==========================================
-// 1. 定義人形機器人的運動學修正塊 (雙足)
-// ==========================================
-class CassieKinematicsCorrection : public DynamicCorrectionBlock {
-public:
-    CassieKinematicsCorrection(const std::string& urdf_path) {
-        // 1. 初始化 Pinocchio 模型 (FreeFlyer)
-        pinocchio::urdf::buildModel(urdf_path, pinocchio::JointModelFreeFlyer(), model_);
-        data_ = pinocchio::Data(model_);
-
-        // 2. 獲取 Frame ID
-        vectornav_id_ = model_.getFrameId("vectorNav");
-        left_toe_id_  = model_.getFrameId("left_toe");
-        right_toe_id_ = model_.getFrameId("right_toe");
-
-        // 3. 預設關節映射 (14 個廣義座標索引)
-        std::vector<std::string> joint_names = {
-            "hip_abduction_left", "hip_rotation_left", "hip_flexion_left", "knee_joint_left", 
-            "knee_to_shin_left", "ankle_joint_left", "toe_joint_left",
-            "hip_abduction_right", "hip_rotation_right", "hip_flexion_right", "knee_joint_right", 
-            "knee_to_shin_right", "ankle_joint_right", "toe_joint_right"
-        };
-        for (const auto& name : joint_names) {
-            q_indices_.push_back(model_.idx_qs[model_.getJointId(name)]);
-        }
-
-        // 4. 初始化 Observation (左腳 index 0, 右腳 index 1)
-        obs.resize(2);
-        obs[0].name = "left_foot";
-        obs[1].name = "right_foot";
-        
-        // 設定觀測雜訊 (Cassie 實務上約 0.01m ~ 0.05m)
-        obs[0].noise = Eigen::Matrix3d::Identity() * 0.01;
-        obs[1].noise = Eigen::Matrix3d::Identity() * 0.01;
-    }
-
-    // 此處接收 raw encoder 並更新內部觀測值
-    void set_measurements(const Eigen::VectorXd& q_raw, const Eigen::Vector2i& contact) {
-        // 映射 q (35維)
-        Eigen::VectorXd q = pinocchio::neutral(model_);
-        for (size_t i = 0; i < 14; ++i) {
-            int idx = q_indices_[i];
-            q[idx]     = std::cos(q_raw[i]);
-            q[idx + 1] = std::sin(q_raw[i]);
-        }
-
-        // Pinocchio FK
-        pinocchio::forwardKinematics(model_, data_, q);
-        pinocchio::updateFramePlacements(model_, data_);
-
-        const auto& oM_v = data_.oMf[vectornav_id_];
-        
-        // 更新左腳觀測
-        obs[0].data = oM_v.actInv(data_.oMf[left_toe_id_]).translation();
-        obs[0].is_active = (contact[0] > 0);
-
-        // 更新右腳觀測
-        obs[1].data = oM_v.actInv(data_.oMf[right_toe_id_]).translation();
-        obs[1].is_active = (contact[1] > 0);
-    }
-
-private:
-    pinocchio::Model model_;
-    pinocchio::Data data_;
-    std::vector<int> q_indices_;
-    pinocchio::FrameIndex vectornav_id_, left_toe_id_, right_toe_id_;
-};
-
-// ==========================================
-// 2. 狀態估測 ROS 2 節點
-// ==========================================
 class InEKFNode : public rclcpp::Node {
 public:
     InEKFNode() : Node("inekf_estimator_node") {
         // 1. 初始化設定與狀態
-        RobotStateConfig config;
+        inekf::RobotStateConfig config;
         config.bias_estimate_enable = true;
         config.rot_init_std = 0.01;
         config.vel_init_std = 0.1;
         config.pos_init_std = 0.01;
         
         // 採用 World Frame 與 Right-Invariant，適合人形機器人底盤估測
-        state_ = std::make_shared<RobotState>(config, FrameType::World, ErrorType::RightInvariant);
-
-        std::string urdf_path = "src/inEKF_mini/cassie_description/urdf/cassie.urdf";
-
+        state_ = std::make_shared<inekf::RobotState>(config, inekf::FrameType::World, inekf::ErrorType::RightInvariant);
         // 2. 註冊修正塊
+        std::string urdf_path = "src/inEKF_mini/cassie_description/urdf/cassie.urdf";
         cassie_block_ = registry_.addBlock<CassieKinematicsCorrection>(urdf_path);
 
         // 3. ROS 通訊介面
@@ -125,78 +54,83 @@ private:
     
 
     /* inekf */
-    std::shared_ptr<RobotState> state_;
-    CorrectionRegistry registry_;
+    std::shared_ptr<inekf::RobotState> state_;
+    inekf::CorrectionRegistry registry_;
     // propagation
     rclcpp::Time last_imu_time_;
     bool is_calibrated_ = false;
     inekf::Welford<3> w_welford_; // angular_velocity
     inekf::Welford<3> a_welford_; // linear_acceleration
-    double imu_tau = 0.1; // 100ms 的特徵時間
+    double imu_time_const = 0.1; // 100ms 的特徵時間
     // correction blocks
     std::shared_ptr<CassieKinematicsCorrection> cassie_block_;
+
+    Eigen::VectorXd latest_q_raw_ = Eigen::VectorXd::Zero(14);
+    Eigen::Vector2i latest_contact_ = Eigen::Vector2i::Zero();
+    bool has_new_joint_data_ = false;
+
+    Eigen::Vector2i get_contact_status() {
+        // 實務上之後要在這裡接動量觀測器(MO)
+        // 目前先暫時寫死雙腳著地(1, 1)，確保 filter 能直接跑
+        return Eigen::Vector2i(1, 1);
+    }
+
+    void welford_imu_calibration(const Eigen::Vector3d& w_raw, const Eigen::Vector3d& a_raw) {
+        if (w_welford_.count() < 500) {
+            w_welford_.update(w_raw);
+            a_welford_.update(a_raw);
+        } else {
+            state_->reset(w_welford_.mean(), a_welford_.mean(), w_welford_.variance(), a_welford_.variance());
+            is_calibrated_ = true;
+            Eigen::Vector3d wb = w_welford_.mean();  Eigen::Vector3d w_var = w_welford_.variance();
+            Eigen::Vector3d ab = a_welford_.mean();  Eigen::Vector3d a_var = a_welford_.variance();
+            RCLCPP_INFO(this->get_logger(), "--- InEKF Calibration Complete ---");
+            RCLCPP_INFO(this->get_logger(), "Gyro  Bias: [%.4f, %.4f, %.4f]", wb.x(), wb.y(), wb.z());
+            RCLCPP_INFO(this->get_logger(), "Gyro  Var : [%.4f, %.4f, %.4f]", w_var.x(), w_var.y(), w_var.z());
+            RCLCPP_INFO(this->get_logger(), "Accel Mean: [%.4f, %.4f, %.4f] (Gravity included)", ab.x(), ab.y(), ab.z());
+            RCLCPP_INFO(this->get_logger(), "Accel Var : [%.4f, %.4f, %.4f]", a_var.x(), a_var.y(), a_var.z());
+        }            
+    }
 
     void imu_callback(const sensor_msgs::msg::Imu::SharedPtr msg) {
         rclcpp::Time current_time = msg->header.stamp;
         Eigen::Vector3d w_raw(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z);
         Eigen::Vector3d a_raw(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z);
 
-        if (!is_calibrated_) {
-            if (w_welford_.count() < 500) {
-                w_welford_.update(w_raw);
-                a_welford_.update(a_raw);
-            } else {
-                state_->reset(w_welford_.mean(), a_welford_.mean(), w_welford_.variance(), a_welford_.variance());
-                last_imu_time_ = msg->header.stamp;
-                is_calibrated_ = true;
-                // print calibration results
-                Eigen::Vector3d wb = w_welford_.mean();
-                Eigen::Vector3d ab = a_welford_.mean();
-                Eigen::Vector3d w_var = w_welford_.variance();
-                Eigen::Vector3d a_var = a_welford_.variance();
-                RCLCPP_INFO(this->get_logger(), "--- InEKF Calibration Complete ---");
-                RCLCPP_INFO(this->get_logger(), "Gyro  Bias: [%.4f, %.4f, %.4f]", wb.x(), wb.y(), wb.z());
-                RCLCPP_INFO(this->get_logger(), "Gyro  Var : [%.4f, %.4f, %.4f]", w_var.x(), w_var.y(), w_var.z());
-                RCLCPP_INFO(this->get_logger(), "Accel Mean: [%.4f, %.4f, %.4f] (Gravity included)", ab.x(), ab.y(), ab.z());
-                RCLCPP_INFO(this->get_logger(), "Accel Var : [%.4f, %.4f, %.4f]", a_var.x(), a_var.y(), a_var.z());
-            }            
-            return;
-        }
         double dt = (current_time - last_imu_time_).seconds();
         last_imu_time_ = current_time;
         if (dt <= 0 || dt > 0.1) return;
-        // dynamic noise estimation
-        double adaptive_alpha = std::min(dt / imu_tau, 1.0);
+        // welford dynamic noise estimation
+        if (!is_calibrated_) { welford_imu_calibration(w_raw, a_raw); return;}
+        double adaptive_alpha = std::min(dt / imu_time_const, 1.0);
         w_welford_.update_weighted(w_raw, adaptive_alpha);
         a_welford_.update_weighted(a_raw, adaptive_alpha);
+
         // Propagation
         state_->set_Q_imu(w_welford_.variance(), a_welford_.variance());
         state_->propagate(w_raw, a_raw, dt);
+
+        // 2. 【分頻核心】檢查這段期間內，有沒有低頻的關節更新進來？
+        if (has_new_joint_data_) {
+            cassie_block_->set_measurements(latest_q_raw_, latest_contact_);
+            cassie_block_->correct(*state_);
+            has_new_joint_data_ = false; // 清除旗標
+        }
+
         publish_state(current_time);
     }
 
     void joint_callback(const sensor_msgs::msg::JointState::SharedPtr msg) {
         if (!is_calibrated_) return;
 
-        // --- 1. 準備數據 ---
-        // 將 ROS msg 轉為 Eigen (需注意 Cassie URDF 14 個關節的對應順序)
-        Eigen::VectorXd q_raw = Eigen::VectorXd::Zero(14);
-        for(size_t i=0; i<14; ++i) {
-            q_raw[i] = msg->position[i]; 
+        // 【極快】只做資料對齊與快取，不做任何矩陣或濾波運算
+        for (size_t i = 0; i < 14; ++i) {
+            latest_q_raw_[i] = msg->position[i]; // 實務上要加前面提過的 Name Mapping
         }
-
-        // --- 2. 處理接觸狀態 ---
-        // 真實 Cassie 通常透過足端壓感或 joint_torque 判定
-        // 這裡暫時維持簡單邏輯或從特定 topic 讀取
-        Eigen::Vector2i contact(0, 0);
-        // 假設你有判定邏輯，例如：if(force > threshold) contact[0] = 1;
+        // 假設從別處或閾值拿到 contact
+        latest_contact_ = get_contact_status(); 
         
-        // --- 3. 執行運動學計算與 InEKF 修正 ---
-        // 這會觸發你寫在 CassieKinematicsCorrection 裡的 Pinocchio FK
-        cassie_block_->set_measurements(q_raw, contact);
-
-        // 自動執行結構檢查與 Kalman 更新
-        cassie_block_->correct(*state_);
+        has_new_joint_data_ = true; // 舉起標記旗標
     }
 
     void publish_state(const rclcpp::Time& stamp) {
@@ -245,12 +179,7 @@ private:
 int main(int argc, char **argv) {
     rclcpp::init(argc, argv);
     auto node = std::make_shared<InEKFNode>();
-    
-    // 考慮人形機器人高頻 IMU (500Hz~1kHz) 的特性，建議使用 MultiThreadedExecutor
-    rclcpp::executors::MultiThreadedExecutor executor;
-    executor.add_node(node);
-    executor.spin();
-    
+    rclcpp::spin(node); 
     rclcpp::shutdown();
     return 0;
 }

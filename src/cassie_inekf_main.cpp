@@ -78,8 +78,10 @@ int main() {
     state->set_position(Eigen::Vector3d(0, 0, 1));
 
     // // 3. 準備結果緩衝區 (避免迴圈內寫入檔案)
-    // std::stringstream res_ss;
-    // res_ss << "p_x,p_y,p_z,v_x,v_y,v_z,r11,r12,r13,r21,r22,r23,r31,r32,r33\n";
+    std::stringstream res_ss;
+    res_ss << "p_x,p_y,p_z,v_x,v_y,v_z,r11,r12,r13,r21,r22,r23,r31,r32,r33\n";
+    std::stringstream zupt_ss;
+    zupt_ss << "t,left_zupt,right_zupt,left_gt,right_gt,left_vel_norm,right_vel_norm\n";
 
     double last_t = data_stream[0].t;
     std::cout << "[START] 狀態估測開始運行..." << std::endl;
@@ -94,24 +96,44 @@ int main() {
         // A. 傳播與修正
         state->propagate(data.gyro, data.acc, dt);
 
-        cassie_leg->set_measurements(data.enc, data.contact);
+        // 自己判定接觸(ZUPT)
+        Eigen::VectorXd dq = Eigen::VectorXd::Zero(data.enc.size());
+        if (step > 0 && dt > 0) {
+            Eigen::VectorXd dq_candidate = (data.enc - data_stream[step - 1].enc) / dt;
+            // 差分太大代表 encoder 還沒穩定，直接給零
+            if (dq_candidate.norm() < 50.0) {
+                dq = dq_candidate;
+    }
+        }
+
+        auto [left_vel_norm, right_vel_norm] = cassie_leg->set_measurements(*state, data.enc, dq, data.gyro);
+
+        zupt_ss << data.t << ","
+        << (int)cassie_leg->obs[0].is_active << ","
+        << (int)cassie_leg->obs[1].is_active << ","
+        << data.contact[0] << ","
+        << data.contact[1] << ","
+        << left_vel_norm << ","    // 新增
+        << right_vel_norm << "\n"; // 新增
+
+        // cassie_leg->set_measurements(data.enc, data.contact);
         cassie_leg->correct(*state);
 
-        // // B. 緩衝結果
-        // if (step % 1 == 0) { // 可以調整儲存頻率
-        //     const auto& p = state->get_position();
-        //     const auto& v = state->get_velocity();
-        //     const auto& R = state->get_rotation();
-        //     res_ss << p.x() << "," << p.y() << "," << p.z() << ","
-        //            << v.x() << "," << v.y() << "," << v.z() << ","
-        //            << R(0,0) << "," << R(0,1) << "," << R(0,2) << ","
-        //            << R(1,0) << "," << R(1,1) << "," << R(1,2) << ","
-        //            << R(2,0) << "," << R(2,1) << "," << R(2,2) << "\n";
-        // }
+        // B. 緩衝結果
+        if (step % 1 == 0) { // 可以調整儲存頻率
+            const auto& p = state->get_position();
+            const auto& v = state->get_velocity();
+            const auto& R = state->get_rotation();
+            res_ss << p.x() << "," << p.y() << "," << p.z() << ","
+                   << v.x() << "," << v.y() << "," << v.z() << ","
+                   << R(0,0) << "," << R(0,1) << "," << R(0,2) << ","
+                   << R(1,0) << "," << R(1,1) << "," << R(1,2) << ","
+                   << R(2,0) << "," << R(2,1) << "," << R(2,2) << "\n";
+        }
 
-        // if (step % 1000 == 0) {
-        //     std::cout << "\r處理中: " << (step * 100 / data_stream.size()) << "%" << std::flush;
-        // }
+        if (step % 1000 == 0) {
+            std::cout << "\r處理中: " << (step * 100 / data_stream.size()) << "%" << std::flush;
+        }
     }
     auto end_time = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double> diff = end_time - start_time;
@@ -123,11 +145,17 @@ int main() {
     std::cout << "實時率 (RTF): " << diff.count() / (data_stream.back().t - data_stream.front().t) << " (越小越快)" << std::endl;
     std::cout << "========================================" << std::endl;
 
-    // // 寫入 CSV
-    // std::cout << "\n[INFO] 正在將結果寫入 CSV..." << std::endl;
-    // std::ofstream res_file(root_path + "src/inekf_result.csv");
-    // res_file << res_ss.str();
-    // std::cout << "\n[INFO] 結果已寫入 CSV" << std::endl;
-    // res_file.close();
+    // 寫入 CSV
+    std::cout << "\n[INFO] 正在將結果寫入 CSV..." << std::endl;
+    std::ofstream res_file(root_path + "src/inekf_result.csv");
+    res_file << res_ss.str();
+    std::cout << "\n[INFO] 結果已寫入 CSV" << std::endl;
+    res_file.close();
+
+    std::ofstream zupt_file(root_path + "src/zupt_result.csv");
+    zupt_file << zupt_ss.str();
+    zupt_file.close();
+    std::cout << "[INFO] ZUPT 結果已寫入 zupt_result.csv" << std::endl;
+
     return 0;
 }

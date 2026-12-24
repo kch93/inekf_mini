@@ -1,4 +1,3 @@
-
 #include "inekf_mini/robot_state.h"
 #include "inekf_mini/math/lie_group.hpp"
 
@@ -156,8 +155,8 @@ void inekf::RobotState::propagate(const Eigen::Vector3d& w_raw, const Eigen::Vec
   } else { 
     // Body frame
     X_.block<3, 3>(0, 0) = G.G0t*R;
-    X_.block<3, 1>(0, 3) = G.G0t*(v - R*g*dt - G.G1*a*dt);
-    X_.block<3, 1>(0, 4) = G.G0t*(p - v*dt + (0.5*R*g - G.G2*a)*dt2);
+    X_.block<3, 1>(0, 3) = G.G0t*(v - (R*g + G.G1*a)*dt);
+    X_.block<3, 1>(0, 4) = G.G0t*(p + v*dt + (0.5*R*g + G.G2*a)*dt2);
     for (int i = BASE_DIM_X; i < dim_X(); ++i) {
       X_.block<3, 1>(0, i) = G.G0t * get_vector(i); // Propagate other states (e.g., landmarks)
     }

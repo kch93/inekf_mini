@@ -1,13 +1,15 @@
-inekf_mini:
-  bias_estimate_enable: true # IMUバイアス推定の有効化
+urdf_path: "src/inEKF_mini/cassie_description/urdf/cassie.urdf"
+# policy_path: "src/cassie_control/policies/walk_policy_v5.onnx" 預定
 
-  p_imu_to_base: [0.0, 0.0, 0.0]  # IMUからロボットのベースフレームへの平行移 (x, y, z)
+inekf_mini:
+  frame_type: "World" # "World" or "Body"
+  error_type: "RightInvariant" # "LeftInvariant" or "RightInvariant"
+  bias_estimate_enable: true
+
+  p_imu_to_base: [0.0, 0.0, 0.0]
   R_imu_to_base: [1.0, 0.0, 0.0
                   0.0, 1.0, 0.0
-                  0.0, 0.0, 1.0]  # IMUからロボットのベースフレームへの回転 (roll, pitch, yaw)
-
-  
-# IMUの初期状態の標準偏差
+                  0.0, 0.0, 1.0]
   initial_std:
     rot: 0.01
     vel: 0.1

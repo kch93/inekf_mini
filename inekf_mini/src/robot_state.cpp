@@ -54,18 +54,20 @@ void RobotState::reset(const Eigen::Vector3d& mean_gyro, const Eigen::Vector3d& 
     Eigen::Vector3d unit_gravity_body = mean_acc.normalized();
     Eigen::Vector3d unit_gravity_world(0.0, 0.0, 1.0);
     Eigen::Quaterniond q0;
-    if (unit_gravity_body.dot(unit_gravity_world) < -0.9999) { 
-        // singular case, choose X-axis
-        q0 = Eigen::Quaterniond(Eigen::AngleAxisd(M_PI, Eigen::Vector3d::UnitX()));
-    } else { 
-        // shortest rotation from body gravity to world gravity
-        q0 = Eigen::Quaterniond::FromTwoVectors(unit_gravity_body, unit_gravity_world);
-    }
+    Eigen::Vector3d f_b = R_imu_in_base * mean_acc;                 // 轉到 base
+    q0 = Eigen::Quaterniond::FromTwoVectors(f_b.normalized(), Eigen::Vector3d::UnitZ());
+    // if (unit_gravity_body.dot(unit_gravity_world) < -0.9999) { 
+    //     // singular case, choose X-axis
+    //     q0 = Eigen::Quaterniond(Eigen::AngleAxisd(M_PI, Eigen::Vector3d::UnitX()));
+    // } else { 
+    //     // shortest rotation from body gravity to world gravity
+    //     q0 = Eigen::Quaterniond::FromTwoVectors(unit_gravity_body, unit_gravity_world);
+    // }
     set_rotation(q0.toRotationMatrix());
     // bias reset
     if (bias_estimate_enabled()) {
         Theta_.segment<3>(0) = mean_gyro;
-        Theta_.segment<3>(3) = mean_acc - get_rotation().transpose()*g;
+        Theta_.segment<3>(3) = mean_acc + R_imu_in_base.transpose() * get_rotation().transpose()*g;
     }
     Q_.block<3, 3>(DIM_THETA, DIM_THETA) = var_gyro.asDiagonal();
     Q_.block<3, 3>(DIM_THETA+ 3, DIM_THETA + 3) = var_acc.asDiagonal();
@@ -203,9 +205,14 @@ Eigen::MatrixXd& RobotState::covariance_processing(Eigen::MatrixXd& P_ref, Frame
     if (cond1 || cond2) {
         const int dim_xi = dim_P() - DIM_THETA;
         const Eigen::MatrixXd Adj = cond1 ? (is_pre ? SEk3::adjoint_inv(X_) : SEk3::adjoint(X_))
-                                          : (is_pre ? SEk3::adjoint(X_) : SEk3::adjoint_inv(X_));                                
-        auto P_block = P_ref.block(DIM_THETA, DIM_THETA, dim_xi, dim_xi);
-        P_block = Adj * P_block * Adj.transpose(); // 直接改變 P_ref 的對應區塊，避免額外的記憶體複製
+                                        : (is_pre ? SEk3::adjoint(X_) : SEk3::adjoint_inv(X_));
+        auto P_xx = P_ref.block(DIM_THETA, DIM_THETA, dim_xi, dim_xi);
+        P_xx = Adj * P_xx * Adj.transpose();
+        if (DIM_THETA > 0) {
+            auto P_tx = P_ref.block(0, DIM_THETA, DIM_THETA, dim_xi);
+            P_tx = P_tx * Adj.transpose();
+            P_ref.block(DIM_THETA, 0, dim_xi, DIM_THETA) = P_tx.transpose();
+        }
     }
     return P_ref;
 }

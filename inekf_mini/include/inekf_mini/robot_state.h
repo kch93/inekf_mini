@@ -104,25 +104,38 @@ public:
     }
 
     // --- Isaac Lab Standard Observation Mapping ---
-    Eigen::Vector3d world_lin_vel() const {
-        if (frame_type == FrameType::World) { return get_velocity(); }
-        return -get_rotation().transpose() * get_velocity();
-    }
-
     Eigen::Vector3d base_lin_vel() const {
         if (frame_type == FrameType::Body) { return -get_velocity(); }
         return get_rotation().transpose() * get_velocity();
     }
-
     Eigen::Vector3d base_ang_vel(const Eigen::Vector3d& w_raw) const {
         return R_imu_in_base * (w_raw - get_bg());
     }
-    
     Eigen::Vector3d projected_gravity() const {
         if (frame_type == FrameType::World) { 
             return -get_rotation().row(2).transpose(); 
         }
         return -get_rotation().col(2);
+    }
+
+    Eigen::Vector3d world_lin_vel() const {
+        if (frame_type == FrameType::World) { return get_velocity(); }
+        return -get_rotation().transpose() * get_velocity();
+    }
+    // Eigen::Vector3d world_ang_vel(const Eigen::Vector3d& w_raw) const {
+    //     if (frame_type == FrameType::World) { return get_rotation() * base_ang_vel(w_raw); }
+    //     return get_rotation().transpose() * base_ang_vel(w_raw);
+    // }
+    // Eigen::Vector3d world_position() const {
+    //     if (frame_type == FrameType::Body) { return get_rotation().transpose() * (-get_position()); }
+    //     return get_position();  // InEKF 內部存的 p
+    // }
+    Eigen::Matrix3d world_orientation() const {
+        if (frame_type == FrameType::Body) { return get_rotation().transpose(); }
+        return get_rotation();  // InEKF 內部存的 R
+    }
+    Eigen::Quaterniond world_orientation_quat() const {
+        return Eigen::Quaterniond(world_orientation()).normalized();
     }
 };
 } // namespace inekf
