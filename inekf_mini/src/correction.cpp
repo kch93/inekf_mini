@@ -106,4 +106,44 @@ void DynamicCorrectionBlock::correct(RobotState& state) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// RobotState::update —— EKF 修正 (跟 propagate() 放在 propagation.cpp 一樣，宣告在 RobotState)
+// ---------------------------------------------------------------------------
+void RobotState::update(const Linearization& lin) {
+    const int m = static_cast<int>(lin.rows.size());
+    if (m == 0) return;
+    const int n = dim_P();
+    const bool left = (lin.error == ErrorType::LeftInvariant);
+    const bool convert = (lin.error != error_internal);
+
+    Eigen::MatrixXd P = P_;
+    if (convert) change_error_type(P, X_, DIM_THETA, left);
+
+    // PHᵀ 與 S：只用到 H 指向的 P 欄塊
+    Eigen::MatrixXd PHT = Eigen::MatrixXd::Zero(n, 3 * m);
+    Eigen::VectorXd Z(3 * m);
+    for (int i = 0; i < m; ++i) {
+        Z.segment<3>(3 * i) = lin.rows[i].z;
+        for (const auto& t : lin.rows[i].terms)
+            PHT.middleCols<3>(3 * i).noalias() += P.middleCols<3>(P_index(t)) * t.H.transpose();
+    }
+    Eigen::MatrixXd S = Eigen::MatrixXd::Zero(3 * m, 3 * m);
+    for (int i = 0; i < m; ++i) {
+        for (const auto& t : lin.rows[i].terms)
+            S.middleRows<3>(3 * i).noalias() += t.H * PHT.middleRows<3>(P_index(t));
+        S.block<3, 3>(3 * i, 3 * i) += lin.rows[i].N;
+    }
+    const Eigen::MatrixXd K = S.ldlt().solve(PHT.transpose()).transpose();
+    // 最佳增益下 Joseph form = P − K (PHᵀ)ᵀ
+    P.noalias() -= K * PHT.transpose();
+    P = 0.5 * (P + P.transpose()).eval();
+
+    const Eigen::VectorXd delta = K * Z;
+    if (DIM_THETA > 0) Theta_ += delta.head(DIM_THETA);
+    const Eigen::MatrixXd dX = SEk3::Exp(delta.tail(n - DIM_THETA));
+    X_ = left ? Eigen::MatrixXd(X_ * dX) : Eigen::MatrixXd(dX * X_);
+    if (convert) change_error_type(P, X_, DIM_THETA, !left);
+    P_ = P;
+}
+
 }  // namespace inekf
