@@ -107,9 +107,9 @@ double runNees(FrameType f, ErrorType e, unsigned seed, int steps, double* final
         // 真值傳播 (跟濾波器同一個零階保持模型)
         const Vector3d phi = w * dt;
         const Matrix3d R0 = sim.R;
-        sim.p += sim.v * dt + (R0 * inekf::GammaSO3(phi, 2) * a + 0.5 * kG) * dt * dt;
-        sim.v += (R0 * inekf::GammaSO3(phi, 1) * a + kG) * dt;
-        sim.R = R0 * inekf::GammaSO3(phi, 0);
+        sim.p += sim.v * dt + (R0 * inekf::SO3::Gamma(phi, 2) * a + 0.5 * kG) * dt * dt;
+        sim.v += (R0 * inekf::SO3::Gamma(phi, 1) * a + kG) * dt;
+        sim.R = R0 * inekf::SO3::Gamma(phi, 0);
         sim.bg += nvec(cfg.state.gyro_bias_std * std::sqrt(dt));
         sim.ba += nvec(cfg.state.accel_bias_std * std::sqrt(dt));
 
@@ -308,19 +308,20 @@ TEST(ContactAidedInEKF, CopyIsIndependent) {
 // slot handle：移除後失效，重用同一個 index 時舊 handle 也不會誤認
 TEST(RobotStateSlots, StaleHandleIsRejected) {
     inekf::RobotState s(inekf::RobotStateConfig(), FrameType::World, ErrorType::RightInvariant);
-    inekf::LinearizedRow row;
-    row.terms.push_back({inekf::HTerm::Target::Position, inekf::Slot(), Matrix3d::Identity()});
-    row.terms.push_back({inekf::HTerm::Target::New, inekf::Slot(), -Matrix3d::Identity()});
-    row.N = Matrix3d::Identity() * 1e-4;
-    const auto s1 = s.augment(Vector3d(1, 0, 0), row, ErrorType::RightInvariant, Matrix3d::Zero());
-    const auto s2 = s.augment(Vector3d(2, 0, 0), row, ErrorType::RightInvariant, Matrix3d::Zero());
+    // 新介面直接給 cov(ξ, ξ_new) 與 cov(ξ_new)；這個測試只看 slot，共變異數隨便給
+    auto aug = [&s](const Vector3d& mean) {
+        return s.augment(mean, ErrorType::RightInvariant, MatrixXd::Zero(s.dim_P(), 3), Matrix3d::Identity() * 1e-4,
+                         Matrix3d::Zero());
+    };
+    const auto s1 = aug(Vector3d(1, 0, 0));
+    const auto s2 = aug(Vector3d(2, 0, 0));
     EXPECT_EQ(s.column(s1), 5);
     EXPECT_EQ(s.column(s2), 6);
     s.remove(s1);
     EXPECT_FALSE(s.contains(s1));
     EXPECT_EQ(s.column(s2), 5);                       // 最後一欄搬進空位
     EXPECT_EQ(s.get_vector(5), Vector3d(2, 0, 0));
-    const auto s3 = s.augment(Vector3d(3, 0, 0), row, ErrorType::RightInvariant, Matrix3d::Zero());
+    const auto s3 = aug(Vector3d(3, 0, 0));
     EXPECT_EQ(s3.index, s1.index);                    // index 重用
     EXPECT_FALSE(s.contains(s1));                     // 但舊 handle 的 generation 不同
     EXPECT_THROW(s.column(s1), std::out_of_range);

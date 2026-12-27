@@ -35,7 +35,7 @@ struct LegBlock : inekf::DynamicCorrectionBlock {
 };
 
 // 觀測對應的 d 在 X 的欄位 (-1 = 不在狀態裡)
-int colOf(const RobotState& s, const inekf::DynamicCorrectionBlock::Observation& ob) {
+int colOf(const RobotState& s, const inekf::DynamicObservation& ob) {
     return s.contains(ob.slot) ? s.column(ob.slot) : -1;
 }
 
@@ -132,7 +132,7 @@ TEST(LieGroup, GammaMatchesSeries) {
     std::mt19937 rng(1);
     for (double th : {0.0, 1e-9, 1e-7, 1e-6, 2e-6, 1e-5, 1e-4, 1e-3, 1e-2, 0.3, 1.0, 3.0}) {
         const Vector3d w = randomVec(rng).normalized() * th;
-        const Matrix3d A = inekf::SO3::hat(w);
+        const Matrix3d A = inekf::SO3::skew(w);
         for (int m = 0; m <= 4; ++m) {
             // Γ_m(φ) = Σ_n Aⁿ / (n+m)!
             Matrix3d S = Matrix3d::Zero(), Ak = Matrix3d::Identity();
@@ -143,7 +143,7 @@ TEST(LieGroup, GammaMatchesSeries) {
                 Ak = (Ak * A).eval();
                 fact *= (n + m + 1);
             }
-            const double err = (inekf::GammaSO3(w, m) - S).norm();
+            const double err = (inekf::SO3::Gamma(w, m) - S).norm();
             EXPECT_LT(err, 1e-12) << "theta=" << th << " m=" << m;
         }
     }
@@ -155,7 +155,7 @@ TEST(LieGroup, ExpAdjointInverse) {
         VectorXd xi(3 * (k + 1));
         for (int i = 0; i < xi.size(); ++i) xi(i) = std::normal_distribution<double>(0, 0.7)(rng);
         MatrixXd hat = MatrixXd::Zero(3 + k, 3 + k);
-        hat.block<3, 3>(0, 0) = inekf::SO3::hat(xi.head<3>());
+        hat.block<3, 3>(0, 0) = inekf::SO3::skew(xi.head<3>());
         for (int i = 0; i < k; ++i) hat.block<3, 1>(0, 3 + i) = xi.segment<3>(3 + 3 * i);
         const MatrixXd X = inekf::SEk3::Exp(xi);
         EXPECT_LT((X - MatrixXd(hat.exp())).norm(), 1e-12);
@@ -168,7 +168,7 @@ TEST(LieGroup, ExpAdjointInverse) {
         VectorXd eta(xi.size());
         for (int i = 0; i < eta.size(); ++i) eta(i) = std::normal_distribution<double>(0, 1)(rng);
         MatrixXd eh = MatrixXd::Zero(3 + k, 3 + k);
-        eh.block<3, 3>(0, 0) = inekf::SO3::hat(eta.head<3>());
+        eh.block<3, 3>(0, 0) = inekf::SO3::skew(eta.head<3>());
         for (int i = 0; i < k; ++i) eh.block<3, 1>(0, 3 + i) = eta.segment<3>(3 + 3 * i);
         const MatrixXd C = X * eh * inekf::SEk3::inverse(X);
         VectorXd vee(eta.size());
@@ -395,11 +395,14 @@ void applyMeasurement(Rig& rig, const Measurement& m, const Vector3d& mag_ref) {
     blk.obs[0].data = m.y[0];
     blk.obs[0].noise = m.N;
     if (m.kind == Measurement::Gps) {  // y = p_w
-        blk.setModel(FrameType::World, 0, 0, 1);
+        blk.frame_type = FrameType::World;
+        blk.b = Vector3d(0, 0, 1);
     } else if (m.kind == Measurement::BodyVel) {  // y = R_wᵀ v_w
-        blk.setModel(FrameType::Body, 0, 1, 0);
+        blk.frame_type = FrameType::Body;
+        blk.b = Vector3d(0, -1, 0);
     } else {  // y = R_wᵀ m
-        blk.setModel(FrameType::Body, 1, 0, 0);
+        blk.frame_type = FrameType::Body;
+        blk.b = Vector3d(1, 0, 0);
         blk.obs[0].outer_ref = mag_ref;
     }
     blk.correct(s);
@@ -699,21 +702,6 @@ TEST_P(GeneralAugmentTest, CovarianceMatchesFiniteDifference) {
 
 INSTANTIATE_TEST_SUITE_P(AllConfigs, GeneralAugmentTest,
                          ::testing::Combine(::testing::Values(0, 1, 2, 3), ::testing::Range(0, 7), ::testing::Bool()));
-
-// setModel 是 b 的直觀寫法：係數 = 量測式本身。跟手填的 b 等價 (World 不變號、Body 的 v / p / d 反號)
-TEST(Correction, SetModelMatchesRawB) {
-    inekf::CorrectionBlock pos, vel, dir;
-    pos.setModel(FrameType::World, 0, 0, 1);
-    vel.setModel(FrameType::Body, 0, 1, 0);
-    dir.setModel(FrameType::Body, 1, 0, 0);
-    EXPECT_EQ(pos.b, Vector3d(0, 0, 1));
-    EXPECT_EQ(vel.b, Vector3d(0, -1, 0));
-    EXPECT_EQ(dir.b, Vector3d(1, 0, 0));
-    inekf::DynamicCorrectionBlock leg;
-    leg.setModel(FrameType::Body, 0, 0, -1, 1);
-    EXPECT_EQ(leg.b, Eigen::Vector4d(0, 0, 1, -1));
-    EXPECT_EQ(leg.frame_type, FrameType::Body);
-}
 
 // set_X / set_P / set_theta 的維度不對就丟例外 (以前在 Release 下是無聲的記憶體錯誤)
 TEST(Structure, SettersCheckDimensions) {

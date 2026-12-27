@@ -11,7 +11,8 @@ ContactAidedInEKF::ContactAidedInEKF(int num_contacts, const Config& config)
     : config_(config), state_(config.state, config.frame, config.error) {
     if (num_contacts < 0) throw std::invalid_argument("ContactAidedInEKF: num_contacts 不能是負的");
     // 接觸點量測：data = R_wbᵀ (d − p) (base frame)
-    contacts_.setModel(FrameType::Body, 0, 0, -1, 1);
+    contacts_.frame_type = FrameType::Body;
+    contacts_.b = Eigen::Vector4d(0, 0, 1, -1);
     contacts_.process_noise = Eigen::Matrix3d::Identity() * config.contact_velocity_std * config.contact_velocity_std;
     contacts_.use_leaving_obs = config.correct_on_contact_release;
     contacts_.obs.resize(num_contacts);
@@ -64,7 +65,8 @@ void ContactAidedInEKF::correctContacts(const std::vector<ContactMeasurement>& c
 void ContactAidedInEKF::correctPosition(const Eigen::Vector3d& p_world, const Eigen::Matrix3d& cov_world) {
     if (diverged_) return;
     CorrectionBlock blk;
-    blk.setModel(FrameType::World, 0, 0, 1);  // y = p
+    blk.frame_type = FrameType::World;  // y = p
+    blk.b = Eigen::Vector3d(0, 0, 1);
     blk.obs.resize(1);
     blk.obs[0].data = p_world;
     blk.obs[0].noise = cov_world;
@@ -75,7 +77,8 @@ void ContactAidedInEKF::correctPosition(const Eigen::Vector3d& p_world, const Ei
 void ContactAidedInEKF::correctBodyVelocity(const Eigen::Vector3d& v_base, const Eigen::Matrix3d& cov_base) {
     if (diverged_) return;
     CorrectionBlock blk;
-    blk.setModel(FrameType::Body, 0, 1, 0);  // y = Rᵀ v
+    blk.frame_type = FrameType::Body;   // y = Rᵀ v
+    blk.b = Eigen::Vector3d(0, -1, 0);
     blk.obs.resize(1);
     blk.obs[0].data = v_base;
     blk.obs[0].noise = cov_base;
@@ -84,7 +87,7 @@ void ContactAidedInEKF::correctBodyVelocity(const Eigen::Vector3d& v_base, const
 }
 
 bool ContactAidedInEKF::contactInState(int i) const {
-    return contacts_.inState(state_, i);
+    return state_.contains(contacts_.obs.at(i).slot);
 }
 
 Eigen::Vector3d ContactAidedInEKF::contactPosition(int i) const {
@@ -119,7 +122,7 @@ Eigen::Matrix3d ContactAidedInEKF::velocityCovariance() const {
     const Eigen::MatrixXd P = covarianceWorldRI();
     const int iR = state_.P_Xidx(0), it = state_.P_Xidx(3);
     Eigen::Matrix<double, 3, 6> J;
-    J << -SO3::hat(velocity()), Eigen::Matrix3d::Identity();
+    J << -SO3::skew(velocity()), Eigen::Matrix3d::Identity();
     Eigen::Matrix<double, 6, 6> Psub;
     Psub << P.block<3, 3>(iR, iR), P.block<3, 3>(iR, it), P.block<3, 3>(it, iR), P.block<3, 3>(it, it);
     return J * Psub * J.transpose();
@@ -129,7 +132,7 @@ Eigen::Matrix3d ContactAidedInEKF::positionCovariance() const {
     const Eigen::MatrixXd P = covarianceWorldRI();
     const int iR = state_.P_Xidx(0), it = state_.P_Xidx(6);
     Eigen::Matrix<double, 3, 6> J;
-    J << -SO3::hat(position()), Eigen::Matrix3d::Identity();
+    J << -SO3::skew(position()), Eigen::Matrix3d::Identity();
     Eigen::Matrix<double, 6, 6> Psub;
     Psub << P.block<3, 3>(iR, iR), P.block<3, 3>(iR, it), P.block<3, 3>(it, iR), P.block<3, 3>(it, it);
     return J * Psub * J.transpose();
