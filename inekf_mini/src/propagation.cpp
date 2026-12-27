@@ -1,20 +1,13 @@
-// propagation.cpp —— IMU 傳播 (均值 + 共變異數)
-//
-// 假設一個 dt 內 base frame 的角速度 w 與加速度 a 為常數 (零階保持)，這時均值的離散式是精確的：
-//   R⁺ = R Γ0(w dt),  v⁺ = v + (R Γ1 a + g) dt,  p⁺ = p + v dt + (R Γ2 a + g/2) dt²
-// 共變異數用誤差動態的精確離散轉移矩陣 Φ (Hartley et al. 2020, IJRR, "Contact-aided invariant EKF")。
-// 致謝：Lie 群基礎與傳播式的寫法參考自 University of Michigan 的 DRIFT (MIT License)。
-//
-// Body frame 的狀態是 X_world⁻¹，所以：
-//   Body-LI 的誤差 = −(World-RI 的誤差)，Body-RI 的誤差 = −(World-LI 的誤差)
-// Φ 的 ξ–ξ 區塊相同，ξ–θ (bias) 區塊差一個負號。這裡一律用 world 的量算 Φ，再依 frame 處理。
+// IMU 傳播，假設一個 dt 內 w、a 為常數：
+// R⁺ = R Γ0,  v⁺ = v + (R Γ1 a + g) dt,  p⁺ = p + v dt + (R Γ2 a + g/2) dt²
+// Φ：Hartley et al. 2020 (IJRR)；寫法參考 DRIFT (University of Michigan, MIT License)
 #include <vector>
 
 #include "inekf_mini/robot_state.h"
 #include "inekf_mini/math/lie_group.hpp"
 
 namespace {
-using inekf::GammaSO3;
+using inekf::SO3::Gamma;
 using inekf::SO3::skew;
 
 struct PropagationTerms {
@@ -23,11 +16,7 @@ struct PropagationTerms {
     Eigen::Matrix3d Psi1, Psi2;     // bias 耦合項
 };
 
-// Ψ1 = ∫₀^dt (Γ0(ws) a)^ Γ1(ws) s ds,   Ψ2 = ∫₀^dt (dt − s) (Γ0(ws) a)^ Γ1(ws) s ds
-// (推導：v 對 b_g 的敏感度 = −[v⁺]× R Γ1 dt + R Ψ1，Ψ2 是 Ψ1 再積一次)。
-// 被積函數是解析函數：|w|·dt < 0.2 (一般 IMU 頻率) 用 4 點 Gauss-Legendre (相對誤差 ~1e-10)，
-// 否則 8 點 (|w|·dt ≤ 1 時 < 1e-12)；
-// 舊版的閉式解要除以 |w|⁷，|w| 很小 (幾乎靜止) 時會相消。
+// Ψ1 = ∫₀^dt [Γ0(w s) a]× Γ1(w s) s ds，Ψ2 同式多乘 (dt − s)；Gauss-Legendre 積分
 void computeBiasTerms(const Eigen::Vector3d& w, const Eigen::Vector3d& a, double dt, PropagationTerms& G) {
     static const double x[8] = {-0.9602898564975363, -0.7966664774136267, -0.5255324099163290, -0.1834346424956498,
                                  0.1834346424956498,  0.5255324099163290,  0.7966664774136267,  0.9602898564975363};
@@ -45,7 +34,7 @@ void computeBiasTerms(const Eigen::Vector3d& w, const Eigen::Vector3d& a, double
         const double s = 0.5 * dt * (xs[i] + 1.0);
         const double ws = 0.5 * dt * ww[i];
         const Eigen::Vector3d phi = w * s;
-        const Eigen::Matrix3d f = skew(GammaSO3(phi, 0) * a) * GammaSO3(phi, 1) * s;
+        const Eigen::Matrix3d f = skew(Gamma(phi, 0) * a) * Gamma(phi, 1) * s;
         G.Psi1 += ws * f;
         G.Psi2 += ws * (dt - s) * f;
     }
@@ -54,9 +43,9 @@ void computeBiasTerms(const Eigen::Vector3d& w, const Eigen::Vector3d& a, double
 void computePropagationTerms(const Eigen::Vector3d& w, const Eigen::Vector3d& a, double dt, bool bias,
                              PropagationTerms& G) {
     const Eigen::Vector3d phi = w * dt;
-    G.G0 = GammaSO3(phi, 0);
-    G.G1 = GammaSO3(phi, 1);
-    G.G2 = GammaSO3(phi, 2);
+    G.G0 = Gamma(phi, 0);
+    G.G1 = Gamma(phi, 1);
+    G.G2 = Gamma(phi, 2);
     G.G0t = G.G0.transpose();
     G.G1t = G.G1.transpose();
     if (bias) computeBiasTerms(w, a, dt, G);
@@ -68,7 +57,7 @@ void inekf::RobotState::propagate(const Eigen::Vector3d& w_raw, const Eigen::Vec
   const bool bias = bias_estimate_enabled();
   const bool body = (frame_internal == FrameType::Body);
 
-  // 座標系轉換：將 IMU 數據轉到 Base Frame (槓桿臂：a_base = a_imu − w×(w×r)，忽略角加速度項)
+  // IMU → base frame (忽略角加速度項)
   const Eigen::Vector3d& r = p_imu_in_base;
   const Eigen::Vector3d w = R_imu_in_base * (w_raw - get_bg());
   const Eigen::Vector3d a = R_imu_in_base * (a_raw - get_ba()) - w.cross(w.cross(r));
@@ -77,18 +66,17 @@ void inekf::RobotState::propagate(const Eigen::Vector3d& w_raw, const Eigen::Vec
   computePropagationTerms(w, a, dt, bias, G);
   const double dt2 = dt * dt;
 
-  // ---- 均值：一律在 world 算 ----
+  // 均值 (在 world 算)
   Eigen::MatrixXd Xw = world_X();
-  const Eigen::Matrix3d R = Xw.block<3, 3>(0, 0);   // 傳播前
+  const Eigen::Matrix3d R = Xw.block<3, 3>(0, 0);  // 傳播前
   const Eigen::Vector3d v = Xw.block<3, 1>(0, 3);
   const Eigen::Vector3d p = Xw.block<3, 1>(0, 4);
   Xw.block<3, 3>(0, 0) = R * G.G0;
   Xw.block<3, 1>(0, 3) = v + (R * G.G1 * a + g) * dt;
   Xw.block<3, 1>(0, 4) = p + v * dt + (R * G.G2 * a + 0.5 * g) * dt2;
-  X_ = body ? SEk3::inverse(Xw) : Xw;              // 擴增向量 (接觸點) 在 world 裡不動
+  X_ = body ? SEk3::inverse(Xw) : Xw;
 
-  // ---- 共變異數 ----
-  // 等價的 world 誤差：World-RI / Body-LI → right；World-LI / Body-RI → left
+  // Φ：Body-LI 誤差 = −(World-RI)，Body-RI 誤差 = −(World-LI)，所以都用 world 的量算
   const bool right = (frame_internal == FrameType::World) == (error_internal == ErrorType::RightInvariant);
   const int dim_xi = dim_P() - DIM_THETA;
   Eigen::MatrixXd Phi = Eigen::MatrixXd::Identity(dim_P(), dim_P());
@@ -98,7 +86,7 @@ void inekf::RobotState::propagate(const Eigen::Vector3d& w_raw, const Eigen::Vec
     Phi.block<3, 3>(DIM_THETA + 3, DIM_THETA) = gx * dt;
     Phi.block<3, 3>(DIM_THETA + 6, DIM_THETA) = 0.5 * gx * dt2;
     Phi.block<3, 3>(DIM_THETA + 6, DIM_THETA + 3) = Eigen::Matrix3d::Identity() * dt;
-    // Gamma_A1 (假設 w = w_raw − b_g、a = a_raw − b_a；外參與槓桿臂在下面補)
+    // Gamma_A1
     if (bias) {
       const Eigen::Matrix3d RG1dt = R * G.G1 * dt;
       Phi.block<3, 3>(DIM_THETA, 0) = -RG1dt;                                                   // Phi_15
@@ -131,29 +119,21 @@ void inekf::RobotState::propagate(const Eigen::Vector3d& w_raw, const Eigen::Vec
     }
   }
   if (bias) {
-    // 上面的 bias 欄 C_g、C_a 是對「base frame 輸入 w、a 減少一單位」的敏感度。實際上
-    //   w = R_ib (w_raw − b_g)，a = R_ib (a_raw − b_a) − w×(w×r)
-    //   ∂x/∂b_g = C_g R_ib + C_a ([w×r]× + [w]×[r]×) R_ib,   ∂x/∂b_a = C_a R_ib
-    // 舊版漏了 R_ib (Cassie 的 R_ib = diag(1,−1,−1)，y、z 兩軸的 bias Jacobian 正負號是反的)。
+    // 補上外參與槓桿臂：w = R_ib (w_raw − b_g)，a = R_ib (a_raw − b_a) − w×(w×r)
     const Eigen::MatrixXd Cg = Phi.block(DIM_THETA, 0, dim_xi, 3);
     const Eigen::MatrixXd Ca = Phi.block(DIM_THETA, 3, dim_xi, 3);
     const Eigen::Matrix3d L = skew(w.cross(r)) + skew(w) * skew(r);
-    const double sgn = body ? -1.0 : 1.0;  // Body frame 的誤差差一個負號
+    const double sgn = body ? -1.0 : 1.0;
     Phi.block(DIM_THETA, 0, dim_xi, 3) = sgn * (Cg * R_imu_in_base + Ca * L * R_imu_in_base);
     Phi.block(DIM_THETA, 3, dim_xi, 3) = sgn * (Ca * R_imu_in_base);
   }
 
-  // ---- 過程噪聲：IMU frame → base frame；right 誤差再乘 Ad_X ----
-  // Q_ 的 ξ 部分是 3×3 區塊對角 (gyro、accel、位置 0、各擴增向量)。Ad_X 是區塊下三角：
-  //   Ad = [R 0 …; [t_1]×R R …; [t_2]×R 0 R …]   (t_j = X 的第 j 個向量欄：v、p、d_1 …)
-  // 所以 Ad Q Adᵀ 的區塊可以直接寫：S0 = R Q_R Rᵀ，
-  //   (0,0) = S0,  (j,0) = [t_j]× S0,  (j,k) = [t_j]× S0 [t_k]×ᵀ + δ_jk R Q_j Rᵀ
-  // 不管有幾個擴增向量都成立，成本是 O(K²) 個 3×3 乘法 (稠密寫法是 O((3K)³))。
+  // 過程噪聲：IMU → base，right 再算 Ad Q Adᵀ (Q 是區塊對角，直接展開)
   Eigen::MatrixXd Q_bar = Q_;
   Q_bar.block<3, 3>(DIM_THETA, DIM_THETA) = R_imu_in_base * Q_.block<3, 3>(DIM_THETA, DIM_THETA) * R_imu_in_base.transpose();
   Q_bar.block<3, 3>(DIM_THETA + 3, DIM_THETA + 3) =
       R_imu_in_base * Q_.block<3, 3>(DIM_THETA + 3, DIM_THETA + 3) * R_imu_in_base.transpose();
-  if (right) {  // Body-LI：Ad_{X_b⁻¹} = Ad_{X_w}
+  if (right) {
     const Eigen::Matrix3d Rw = Xw.block<3, 3>(0, 0);
     const int K = dim_X() - 3;  // 向量欄數 (v、p、d…)
     const Eigen::Matrix3d S0 = Rw * Q_bar.block<3, 3>(DIM_THETA, DIM_THETA) * Rw.transpose();
@@ -179,14 +159,10 @@ void inekf::RobotState::propagate(const Eigen::Vector3d& w_raw, const Eigen::Vec
     }
   }
 
-  // ---- P⁺ = Φ P Φᵀ + Q̄ dt，利用結構 ----
-  // 四種 frame / error 組合都成立的結構 (b = bias + R、v、p，d = 擴增向量)：
-  //   Φ = [Φ_bb 0; Φ_db Φ_dd]，Φ_db 只有 bias 欄非零 (LI 時全為 0)，Φ_dd 是 3×3 區塊對角 (I 或 Γ0ᵀ)
-  // 成本 O(n_b² n + n²·3) 而不是 O(n³)，擴增向量越多省越多。
+  // P⁺ = Φ P Φᵀ + Q̄ dt，分塊計算：Φ = [Φ_bb 0; Φ_db Φ_dd]，Φ_db 只有 bias 欄，Φ_dd 區塊對角
   const int nb = BASE_DIM_P, nd = dim_P() - nb, nt = DIM_THETA;
-  // 直接引用 Φ、P 的子區塊 (不複製)；P⁺ 另外組好最後才寫回 P_
   const auto Phi_bb = Phi.topLeftCorner(nb, nb);
-  const auto Phi_dt = Phi.block(nb, 0, nd, nt);  // d 列的 bias 欄
+  const auto Phi_dt = Phi.block(nb, 0, nd, nt);
   const auto Pbb = P_.topLeftCorner(nb, nb);
   const auto Pbd = P_.topRightCorner(nb, nd);
   const auto Pdd = P_.bottomRightCorner(nd, nd);
@@ -222,5 +198,5 @@ void inekf::RobotState::propagate(const Eigen::Vector3d& w_raw, const Eigen::Vec
     Pn.bottomRightCorner(nd, nd) = Pn_dd;
   }
   Pn += Q_bar * dt;
-  P_ = 0.5 * (Pn + Pn.transpose()); // Ensure symmetry
+  P_ = 0.5 * (Pn + Pn.transpose());
 }

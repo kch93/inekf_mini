@@ -3,88 +3,102 @@
 #include <stdexcept>
 
 #include "inekf_mini/math/lie_group.hpp"
-#include "inekf_mini/robot_state.h"
 
 namespace inekf {
-
-// setModel 的係數 → b：Body 量測是 X⁻¹ b 的形式，X⁻¹ 的平移欄帶負號，所以 v、p、d 要反號
 namespace {
-Eigen::Vector4d modelToB(FrameType frame, double ref, double v, double p, double d) {
-    const double s = (frame == FrameType::Body) ? -1.0 : 1.0;
-    return Eigen::Vector4d(ref, s * v, s * p, s * d);
-}
-}  // namespace
 
-void CorrectionBlock::setModel(FrameType frame, double ref, double v, double p) {
-    frame_type = frame;
-    b = modelToB(frame, ref, v, p, 0.0).head<3>();
-}
+// 一筆觀測的線性化：z = H ξ + n，H = [−bR[o]×  bv·I  bp·I  bd·I]，cov(n) = N
+struct Row {
+    Eigen::Vector4d b;   // left：b，right：−b
+    Eigen::Vector3d o;
+    Eigen::Vector3d z;
+    Eigen::Matrix3d N;
+    int d;               // d 在 P 的索引，−1 = 不在狀態裡
+};
 
-void DynamicCorrectionBlock::setModel(FrameType frame, double ref, double v, double p, double d) {
-    frame_type = frame;
-    b = modelToB(frame, ref, v, p, d);
-}
-
-ErrorType requiredError(const RobotState& state, FrameType frame_type) {
+ErrorType required_error(const RobotState& state, FrameType frame_type) {
     return frame_type == state.frame_type() ? ErrorType::LeftInvariant : ErrorType::RightInvariant;
 }
 
-// 不變量 EKF 的 b 形式量測：
-//   left  (量測 frame = 狀態 frame)：Z = Rᵀ(data − ŷ) − bR·o，H = [−bR[o]×, bv, bp, bd]，雜訊 Rᵀ N R
-//   right (量測 frame ≠ 狀態 frame)：Z = R·data + ŷ − bR·o，H = −[…]，雜訊 R N Rᵀ
-//   其中 ŷ = bv·v + bp·p + bd·d
-LinearizedRow linearizeB(const RobotState& state, FrameType frame_type, const Eigen::Vector4d& b,
-                         const Eigen::Vector3d& outer_ref, const Eigen::Vector3d& data, const Eigen::Matrix3d& noise,
-                         Slot d_slot, bool is_new) {
-    using T = HTerm::Target;
-    const bool is_left = (frame_type == state.frame_type());
-    const double sign = is_left ? 1.0 : -1.0;
+// d_col：d 在 X 的欄位，−1 = 不在狀態裡
+Row linearize(const RobotState& state, FrameType frame_type, const Eigen::Vector4d& b, const Observation& ob,
+              int d_col = -1) {
+    const bool left = (frame_type == state.frame_type());
     const Eigen::Matrix3d R = state.get_rotation();
-    const Eigen::Matrix3d I = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d y = b[1] * state.get_velocity() + b[2] * state.get_position();
+    if (d_col >= 0) y += b[3] * state.get_vector(d_col);
 
-    LinearizedRow row;
-    if (b[0] != 0) row.terms.push_back({T::Rotation, Slot(), -sign * b[0] * SO3::hat(outer_ref)});
-    if (b[1] != 0) row.terms.push_back({T::Velocity, Slot(), sign * b[1] * I});
-    if (b[2] != 0) row.terms.push_back({T::Position, Slot(), sign * b[2] * I});
-    Eigen::Vector3d y_est = b[1] * state.get_velocity() + b[2] * state.get_position();
-    if (b[3] != 0) {
-        if (is_new) {
-            row.terms.push_back({T::New, Slot(), sign * b[3] * I});
-        } else if (d_slot.valid()) {
-            row.terms.push_back({T::Vector, d_slot, sign * b[3] * I});
-            y_est += b[3] * state.get_vector(state.column(d_slot));
-        }
-    }
-    if (is_left) {
-        row.z = R.transpose() * (data - y_est) - b[0] * outer_ref;
-        row.N = R.transpose() * noise * R;
+    Row row;
+    row.b = (left ? 1.0 : -1.0) * b;
+    row.o = ob.outer_ref;
+    row.d = d_col >= 0 ? state.P_Xvecidx(d_col) : -1;
+    if (left) {
+        row.z = R.transpose() * (ob.data - y) - b[0] * ob.outer_ref;
+        row.N = R.transpose() * ob.noise * R;
     } else {
-        row.z = R * data + y_est - b[0] * outer_ref;
-        row.N = R * noise * R.transpose();
+        row.z = R * ob.data + y - b[0] * ob.outer_ref;
+        row.N = R * ob.noise * R.transpose();
     }
     return row;
 }
 
-void CorrectionBlock::correct(RobotState& state) const {
-    Linearization lin{requiredError(state, frame_type), {}};
-    const Eigen::Vector4d b4(b[0], b[1], b[2], 0.0);
-    for (const auto& ob : obs) lin.rows.push_back(linearizeB(state, frame_type, b4, ob.outer_ref, ob.data, ob.noise));
-    state.update(lin);
+struct Innovation {
+    Eigen::MatrixXd PHT, S;
+    Eigen::VectorXd z;
+};
+
+// PHᵀ、S = H P Hᵀ + N，只取 H 用到的欄塊 / 列塊
+Innovation compute_innovation(const RobotState& state, ErrorType error, const std::vector<Row>& rows) {
+    const int m = static_cast<int>(rows.size());
+    const int iR = state.P_Xidx(0), iv = state.P_Xidx(3), ip = state.P_Xidx(6);
+    const Eigen::MatrixXd P = state.get_P(error);
+    Innovation y{Eigen::MatrixXd(P.rows(), 3 * m), Eigen::MatrixXd(3 * m, 3 * m), Eigen::VectorXd(3 * m)};
+
+    for (int i = 0; i < m; ++i) {   // P Hᵀ
+        const Row& r = rows[i];
+        auto PHT_i = y.PHT.middleCols<3>(3 * i);
+        PHT_i = r.b[0] * P.middleCols<3>(iR) * SO3::skew(r.o)
+              + r.b[1] * P.middleCols<3>(iv)
+              + r.b[2] * P.middleCols<3>(ip);
+        if (r.d >= 0) PHT_i += r.b[3] * P.middleCols<3>(r.d);
+        y.z.segment<3>(3 * i) = r.z;
+    }
+    for (int i = 0; i < m; ++i) {   // H (P Hᵀ) + N，要等 PHᵀ 全部算完
+        const Row& r = rows[i];
+        auto S_i = y.S.middleRows<3>(3 * i);
+        S_i = -r.b[0] * SO3::skew(r.o) * y.PHT.middleRows<3>(iR)
+            + r.b[1] * y.PHT.middleRows<3>(iv)
+            + r.b[2] * y.PHT.middleRows<3>(ip);
+        if (r.d >= 0) S_i += r.b[3] * y.PHT.middleRows<3>(r.d);
+        S_i.middleCols<3>(3 * i) += r.N;
+    }
+    return y;
 }
 
-bool DynamicCorrectionBlock::inState(const RobotState& state, int i) const {
-    return state.contains(obs.at(i).slot);
+}  // namespace
+
+void CorrectionBlock::correct(RobotState& state) const {
+    const ErrorType error = required_error(state, frame_type);
+    const Eigen::Vector4d b4(b[0], b[1], b[2], 0.0);
+    std::vector<Row> rows;
+    for (const auto& ob : obs) rows.push_back(linearize(state, frame_type, b4, ob));
+    const Innovation y = compute_innovation(state, error, rows);
+    state.update(error, y.PHT, y.S, y.z);
 }
 
 void DynamicCorrectionBlock::correct(RobotState& state) {
+    if (b[3] == 0.0) throw std::invalid_argument("DynamicCorrectionBlock: bd 不能是 0，請用 CorrectionBlock");
+    const ErrorType error = required_error(state, frame_type);
+
     // 1. 修正
-    Linearization lin{requiredError(state, frame_type), {}};
+    std::vector<Row> rows;
     for (const auto& ob : obs) {
         if (state.contains(ob.slot) && (ob.is_active || use_leaving_obs))
-            lin.rows.push_back(linearizeB(state, frame_type, b, ob.outer_ref, ob.data, ob.noise, ob.slot));
+            rows.push_back(linearize(state, frame_type, b, ob, state.column(ob.slot)));
     }
-    state.update(lin);
-    if (b[3] == 0) return;
+    const Innovation y = compute_innovation(state, error, rows);
+    state.update(error, y.PHT, y.S, y.z);
+
     // 2. 移出
     for (auto& ob : obs) {
         if (state.contains(ob.slot) && !ob.is_active) {
@@ -92,58 +106,36 @@ void DynamicCorrectionBlock::correct(RobotState& state) {
             ob.slot = Slot();
         }
     }
-    // 3. 加入：初值讓創新量為 0
-    //   left ：data = b0·R·o + b1·v + b2·p + b3·d   right：data = Rᵀ (b0·o − b1·v − b2·p − b3·d)
-    const bool is_left = (frame_type == state.frame_type());
+
+    // 3. 加入：取 z = 0 解出 d，誤差 ξ_d = −(H ξ + n) / bd
     for (auto& ob : obs) {
         if (!ob.is_active || state.contains(ob.slot)) continue;
-        const Eigen::Matrix3d R = state.get_rotation();
-        const Eigen::Vector3d rhs = is_left ? Eigen::Vector3d(ob.data - b[0] * R * ob.outer_ref)
-                                            : Eigen::Vector3d(b[0] * ob.outer_ref - R * ob.data);
-        const Eigen::Vector3d mean = (rhs - b[1] * state.get_velocity() - b[2] * state.get_position()) / b[3];
-        const LinearizedRow row = linearizeB(state, frame_type, b, ob.outer_ref, ob.data, ob.noise, Slot(), true);
-        ob.slot = state.augment(mean, row, requiredError(state, frame_type), process_noise);
+        const Row r = linearize(state, frame_type, b, ob);
+        const Eigen::Vector3d d = (error == ErrorType::LeftInvariant)
+            ? Eigen::Vector3d(state.get_rotation() * r.z / b[3])
+            : Eigen::Vector3d(-r.z / b[3]);
+        const Innovation y_new = compute_innovation(state, error, {r});
+        ob.slot = state.augment(d, error, -y_new.PHT / r.b[3], y_new.S / (b[3] * b[3]), process_noise);
     }
 }
 
-// ---------------------------------------------------------------------------
-// RobotState::update —— EKF 修正 (跟 propagate() 放在 propagation.cpp 一樣，宣告在 RobotState)
-// ---------------------------------------------------------------------------
-void RobotState::update(const Linearization& lin) {
-    const int m = static_cast<int>(lin.rows.size());
-    if (m == 0) return;
-    const int n = dim_P();
-    const bool left = (lin.error == ErrorType::LeftInvariant);
-    const bool convert = (lin.error != error_internal);
+// PHᵀ、S 在 error 的誤差座標下；LI：X̂ Exp(δ)，RI：Exp(δ) X̂
+void RobotState::update(ErrorType error, const Eigen::MatrixXd& PHT, const Eigen::MatrixXd& S,
+                        const Eigen::VectorXd& z) {
+    if (z.size() == 0) return;
+    const bool left = (error == ErrorType::LeftInvariant);
+    Eigen::MatrixXd P = get_P(error);
 
-    Eigen::MatrixXd P = P_;
-    if (convert) change_error_type(P, X_, DIM_THETA, left);
-
-    // PHᵀ 與 S：只用到 H 指向的 P 欄塊
-    Eigen::MatrixXd PHT = Eigen::MatrixXd::Zero(n, 3 * m);
-    Eigen::VectorXd Z(3 * m);
-    for (int i = 0; i < m; ++i) {
-        Z.segment<3>(3 * i) = lin.rows[i].z;
-        for (const auto& t : lin.rows[i].terms)
-            PHT.middleCols<3>(3 * i).noalias() += P.middleCols<3>(P_index(t)) * t.H.transpose();
-    }
-    Eigen::MatrixXd S = Eigen::MatrixXd::Zero(3 * m, 3 * m);
-    for (int i = 0; i < m; ++i) {
-        for (const auto& t : lin.rows[i].terms)
-            S.middleRows<3>(3 * i).noalias() += t.H * PHT.middleRows<3>(P_index(t));
-        S.block<3, 3>(3 * i, 3 * i) += lin.rows[i].N;
-    }
     const Eigen::MatrixXd K = S.ldlt().solve(PHT.transpose()).transpose();
-    // 最佳增益下 Joseph form = P − K (PHᵀ)ᵀ
-    P.noalias() -= K * PHT.transpose();
-    P = 0.5 * (P + P.transpose()).eval();
+    P -= K * PHT.transpose();
 
-    const Eigen::VectorXd delta = K * Z;
+    const Eigen::VectorXd delta = K * z;
     if (DIM_THETA > 0) Theta_ += delta.head(DIM_THETA);
-    const Eigen::MatrixXd dX = SEk3::Exp(delta.tail(n - DIM_THETA));
+    const Eigen::MatrixXd dX = SEk3::Exp(delta.tail(dim_P() - DIM_THETA));
     X_ = left ? Eigen::MatrixXd(X_ * dX) : Eigen::MatrixXd(dX * X_);
-    if (convert) change_error_type(P, X_, DIM_THETA, !left);
-    P_ = P;
+
+    if (error != error_internal) convert_error(P, error_internal);
+    P_ = 0.5 * (P + P.transpose());
 }
 
 }  // namespace inekf

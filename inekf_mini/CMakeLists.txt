@@ -1,6 +1,5 @@
 # inekf_mini：不變量 EKF 核心 (只依賴 Eigen)
 add_library(inekf_mini STATIC
-    src/lie_group.cpp
     src/robot_state.cpp
     src/propagation.cpp
     src/correction.cpp

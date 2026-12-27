@@ -5,36 +5,27 @@
 #include <string>
 
 namespace inekf {
-// 預設初始化
 RobotState::RobotState(const RobotStateConfig& config, FrameType f_type, ErrorType e_type) :
-    frame_internal(f_type), error_internal(e_type), config_(config) {
-    R_imu_in_base = config_.R_imu_in_base;
-    p_imu_in_base = config_.p_imu_in_base;
-
-    // initial state SEk3
-    BASE_DIM_X = 5;
-    X_ = Eigen::MatrixXd::Identity(BASE_DIM_X, BASE_DIM_X); // R,v,p
-
-    DIM_THETA = bias_estimate_enabled() ? 6 : 0;
+    frame_internal(f_type), error_internal(e_type),
+    DIM_THETA(config.bias_estimate_enable ? 6 : 0), BASE_DIM_P(DIM_THETA + 3*(BASE_DIM_X - 2)),
+    R_imu_in_base(config.R_imu_in_base), p_imu_in_base(config.p_imu_in_base) {
+    X_ = Eigen::MatrixXd::Identity(BASE_DIM_X, BASE_DIM_X);
     Theta_ = Eigen::VectorXd::Zero(DIM_THETA);
-
-    BASE_DIM_P = DIM_THETA + 3*(BASE_DIM_X - 2);
     P_ = Eigen::MatrixXd::Zero(BASE_DIM_P, BASE_DIM_P);
     Q_ = Eigen::MatrixXd::Zero(BASE_DIM_P, BASE_DIM_P);
 
-    if (bias_estimate_enabled()) {
-        P_.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * std::pow(config_.bg_init_std, 2);
-        P_.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * std::pow(config_.ba_init_std, 2);
-
-        Q_.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * std::pow(config_.gyro_bias_std, 2);
-        Q_.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * std::pow(config_.accel_bias_std, 2);
+    auto set_var = [](Eigen::MatrixXd& M, int i, double std) { M.diagonal().segment<3>(i).setConstant(std * std); };
+    if (DIM_THETA > 0) {
+        set_var(P_, 0, config.bg_init_std);
+        set_var(P_, 3, config.ba_init_std);
+        set_var(Q_, 0, config.gyro_bias_std);
+        set_var(Q_, 3, config.accel_bias_std);
     }
-    P_.block<3, 3>(DIM_THETA, DIM_THETA)         = Eigen::Matrix3d::Identity() * std::pow(config_.rot_init_std, 2);
-    P_.block<3, 3>(DIM_THETA + 3, DIM_THETA + 3) = Eigen::Matrix3d::Identity() * std::pow(config_.vel_init_std, 2);
-    P_.block<3, 3>(DIM_THETA + 6, DIM_THETA + 6) = Eigen::Matrix3d::Identity() * std::pow(config_.pos_init_std, 2);
-
-    Q_.block<3, 3>(DIM_THETA, DIM_THETA)         = Eigen::Matrix3d::Identity() * std::pow(config_.gyro_noise_std, 2);
-    Q_.block<3, 3>(DIM_THETA + 3, DIM_THETA + 3) = Eigen::Matrix3d::Identity() * std::pow(config_.accel_noise_std, 2);
+    set_var(P_, DIM_THETA,     config.rot_init_std);
+    set_var(P_, DIM_THETA + 3, config.vel_init_std);
+    set_var(P_, DIM_THETA + 6, config.pos_init_std);
+    set_var(Q_, DIM_THETA,     config.gyro_noise_std);
+    set_var(Q_, DIM_THETA + 3, config.accel_noise_std);
 }
 
 void RobotState::set_theta(const Eigen::VectorXd& theta) {
@@ -95,77 +86,41 @@ int RobotState::column(Slot slot) const {
     return slot_col_[slot.index];
 }
 
-int RobotState::P_index(const HTerm& t) const {
-    switch (t.target) {
-        case HTerm::Target::Rotation: return P_Xidx(0);
-        case HTerm::Target::Velocity: return P_Xidx(3);
-        case HTerm::Target::Position: return P_Xidx(6);
-        case HTerm::Target::Vector:   return P_Xvecidx(column(t.slot));
-        case HTerm::Target::New:      break;
-    }
-    throw std::invalid_argument("RobotState: Target::New 只能用在 augment()");
-}
-
 // ---------------------------------------------------------------------------
 // 擴增 / 移除
 // ---------------------------------------------------------------------------
-Slot RobotState::augment(const Eigen::Vector3d& mean, const LinearizedRow& row, ErrorType lin_error,
-                         const Eigen::Matrix3d& process_noise) {
-    const HTerm* h_new = nullptr;
-    for (const auto& t : row.terms) {
-        if (t.target == HTerm::Target::New) {
-            if (h_new) throw std::invalid_argument("RobotState::augment: 只能有一個 Target::New");
-            h_new = &t;
-        }
-    }
-    if (!h_new) throw std::invalid_argument("RobotState::augment: 需要一個 Target::New");
-    const Eigen::FullPivLU<Eigen::Matrix3d> lu(h_new->H);
-    if (!lu.isInvertible()) throw std::invalid_argument("RobotState::augment: H_new 不可逆 (量測解不出新向量)");
-    const Eigen::Matrix3d Hinv = lu.inverse();
+Slot RobotState::augment(const Eigen::Vector3d& mean, ErrorType error, const Eigen::MatrixXd& cross,
+                         const Eigen::Matrix3d& self, const Eigen::Matrix3d& process_noise) {
+    const int n = dim_P(), col = dim_X();
+    if (cross.rows() != n || cross.cols() != 3)
+        throw std::invalid_argument("RobotState::augment: cross 應為 dim_P × 3");
 
-    // 先決定 slot (之後 P_index 要用到既有的 slot)
-    int idx;
-    if (!free_slots_.empty()) { idx = free_slots_.back(); free_slots_.pop_back(); }
-    else { idx = static_cast<int>(slot_col_.size()); slot_col_.push_back(-1); slot_gen_.push_back(0); }
+    Eigen::MatrixXd P = get_P(error);
+    P.conservativeResize(n + 3, n + 3);
+    P.topRightCorner(n, 3) = cross;
+    P.bottomLeftCorner(3, n) = cross.transpose();
+    P.bottomRightCorner<3, 3>() = self;
 
-    // 長出一欄 (X) / 三列三欄 (P、Q)
-    const int n_old = dim_P();
-    const int col = dim_X();
     X_.conservativeResize(col + 1, col + 1);
     X_.row(col).setZero();
     X_.col(col).setZero();
     X_(col, col) = 1.0;
     X_.block<3, 1>(0, col) = mean;
-    P_.conservativeResize(n_old + 3, n_old + 3);
-    P_.bottomRows<3>().setZero();
-    P_.rightCols<3>().setZero();
-    Q_.conservativeResize(n_old + 3, n_old + 3);
+
+    Q_.conservativeResize(n + 3, n + 3);
     Q_.bottomRows<3>().setZero();
     Q_.rightCols<3>().setZero();
     Q_.bottomRightCorner<3, 3>() = process_noise;
+
+    if (error != error_internal) convert_error(P, error_internal);
+    P_ = 0.5 * (P + P.transpose());
+
+    // 發 slot
+    int idx;
+    if (!free_slots_.empty()) { idx = free_slots_.back(); free_slots_.pop_back(); }
+    else { idx = static_cast<int>(slot_col_.size()); slot_col_.push_back(-1); slot_gen_.push_back(0); }
     slot_col_[idx] = col;
     col_slot_.push_back(idx);
-
-    // 在線性化的誤差座標下：ξ_new = F ξ_old + G n，F = −H_new⁻¹ [H_j]，G n 的共變異數 = H_new⁻¹ N H_new⁻ᵀ
-    const bool convert = (lin_error != error_internal);
-    const bool left = (lin_error == ErrorType::LeftInvariant);
-    Eigen::MatrixXd P = P_;
-    if (convert) change_error_type(P, X_, DIM_THETA, left);
-    Eigen::MatrixXd cross = Eigen::MatrixXd::Zero(3, n_old);   // F P_old
-    for (const auto& t : row.terms) {
-        if (t.target == HTerm::Target::New) continue;
-        cross.noalias() -= Hinv * t.H * P.block(P_index(t), 0, 3, n_old);
-    }
-    Eigen::Matrix3d self = Hinv * row.N * Hinv.transpose();      // F P_old Fᵀ + G N Gᵀ
-    for (const auto& t : row.terms) {
-        if (t.target == HTerm::Target::New) continue;
-        self.noalias() -= Hinv * t.H * cross.middleCols<3>(P_index(t)).transpose();
-    }
-    P.block(n_old, 0, 3, n_old) = cross;
-    P.block(0, n_old, n_old, 3) = cross.transpose();
-    P.bottomRightCorner<3, 3>() = 0.5 * (self + self.transpose());
-    if (convert) change_error_type(P, X_, DIM_THETA, !left);
-    P_ = P;
     return Slot{idx, slot_gen_[idx]};
 }
 
@@ -194,27 +149,19 @@ void RobotState::remove(Slot slot) {
     free_slots_.push_back(slot.index);
 }
 
-void RobotState::change_error_type(Eigen::MatrixXd& P_ref, const Eigen::MatrixXd& X, int dim_theta, bool to_left) {
-    // ξ_R = Ad_X ξ_L
-    const int dim_xi = P_ref.rows() - dim_theta;
-    const Eigen::MatrixXd Adj = to_left ? SEk3::adjoint_inv(X) : SEk3::adjoint(X);
-    auto P_xx = P_ref.block(dim_theta, dim_theta, dim_xi, dim_xi);
-    P_xx = Adj * P_xx * Adj.transpose();
-    if (dim_theta > 0) {
-        auto P_tx = P_ref.block(0, dim_theta, dim_theta, dim_xi);
-        P_tx = P_tx * Adj.transpose();
-        P_ref.block(dim_theta, 0, dim_xi, dim_theta) = P_tx.transpose();
+void RobotState::convert_error(Eigen::MatrixXd& P, ErrorType to) const {
+    const int n = P.rows() - DIM_THETA;
+    const Eigen::MatrixXd Ad = (to == ErrorType::LeftInvariant) ? SEk3::adjoint_inv(X_) : SEk3::adjoint(X_);
+    P.bottomRightCorner(n, n) = Ad * P.bottomRightCorner(n, n) * Ad.transpose();
+    if (DIM_THETA > 0) {
+        P.topRightCorner(DIM_THETA, n) = P.topRightCorner(DIM_THETA, n) * Ad.transpose();
+        P.bottomLeftCorner(n, DIM_THETA) = P.topRightCorner(DIM_THETA, n).transpose();
     }
 }
 
-Eigen::MatrixXd& RobotState::covariance_processing(Eigen::MatrixXd& P_ref, FrameType block_frame_type, bool is_pre) {
-    // 量測需要的誤差：frame 相同 → LI，不同 → RI
-    const bool need_left = (block_frame_type == frame_internal);
-    const bool have_left = (error_internal == ErrorType::LeftInvariant);
-    if (need_left != have_left) {
-        // 修正前：系統 → 量測需要的；修正後：反過來
-        change_error_type(P_ref, X_, DIM_THETA, is_pre ? need_left : have_left);
-    }
-    return P_ref;
+Eigen::MatrixXd RobotState::get_P(ErrorType error) const {
+    Eigen::MatrixXd P = P_;
+    if (error != error_internal) convert_error(P, error);
+    return P;
 }
 } // namespace inekf
