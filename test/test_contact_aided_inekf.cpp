@@ -7,7 +7,7 @@
 
 #include <cmath>
 
-#include "inekf_mini/contact_aided_inekf.h"
+#include "contact_aided_inekf.h"
 #include "test_helpers.hpp"
 
 using namespace inekf_test;

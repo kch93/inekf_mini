@@ -5,7 +5,7 @@
 #include <cmath>
 #include <sstream>
 
-#include "inekf_mini/contact_aided_inekf.h"
+#include "contact_aided_inekf.h"
 #include "inEKF_mini/cassie_kinematics.h"
 
 // colcon build --base-paths src --packages-select inEKF_mini --cmake-args -DCMAKE_BUILD_TYPE=Release

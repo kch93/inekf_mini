@@ -3,7 +3,6 @@ add_library(inekf_mini STATIC
     src/robot_state.cpp
     src/propagation.cpp
     src/correction.cpp
-    src/contact_aided_inekf.cpp
 )
 target_compile_features(inekf_mini PUBLIC cxx_std_17)
 set_target_properties(inekf_mini PROPERTIES POSITION_INDEPENDENT_CODE ON)

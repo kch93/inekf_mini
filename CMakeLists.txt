@@ -23,8 +23,12 @@ target_include_directories(inEKF_mini_interface INTERFACE
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
 )
+# 足式機器人用的高階包裝 (接觸槽管理 + 發散檢查)：應用層的範例，不屬於 inekf_mini 核心，也不安裝 / 匯出
+add_library(contact_aided_inekf STATIC src/contact_aided/contact_aided_inekf.cpp)
+target_include_directories(contact_aided_inekf PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/contact_aided)
+target_link_libraries(contact_aided_inekf PUBLIC inekf_mini)
 add_executable(cassie_inekf_app src/cassie_inekf_main.cpp)
-target_link_libraries(cassie_inekf_app PRIVATE inEKF_mini_interface inekf_mini pinocchio::pinocchio Eigen3::Eigen)
+target_link_libraries(cassie_inekf_app PRIVATE inEKF_mini_interface contact_aided_inekf pinocchio::pinocchio Eigen3::Eigen)
 
 install(TARGETS cassie_inekf_app DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY cassie_description data DESTINATION share/${PROJECT_NAME})
@@ -51,7 +55,7 @@ if(BUILD_TESTING)
   ament_add_gtest(test_inekf_math test/test_inekf_math.cpp)
   target_link_libraries(test_inekf_math inekf_mini)
   ament_add_gtest(test_contact_aided_inekf test/test_contact_aided_inekf.cpp TIMEOUT 300)
-  target_link_libraries(test_contact_aided_inekf inekf_mini)
+  target_link_libraries(test_contact_aided_inekf contact_aided_inekf)
 endif()
 
 ament_package()

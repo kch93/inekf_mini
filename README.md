@@ -7,10 +7,14 @@
 - 支援 World / Body 兩種狀態座標 × Right / Left Invariant 兩種誤差定義，四種組合都經過數值驗證
 - 量測模型是通用的 `Y = X b` / `Y = X⁻¹ b` 形式，接觸點、位置、速度、方向向量都可以用同一套程式碼
 
-## 快速開始 (高階 API)
+## 快速開始 (範例包裝 `ContactAidedInEKF`)
+
+`ContactAidedInEKF` 是放在 `src/contact_aided/` 的**應用層範例** (接觸槽管理 + 發散檢查)，
+不屬於 `inekf_mini` 核心，也不會安裝 / 匯出；要用就把這兩個檔案複製到自己的專案。
+核心只提供 `RobotState` 與 `CorrectionBlock` / `DynamicCorrectionBlock`。
 
 ```cpp
-#include "inekf_mini/contact_aided_inekf.h"
+#include "contact_aided_inekf.h"   // src/contact_aided/
 
 inekf::ContactAidedInEKF::Config cfg;
 cfg.state.R_imu_in_base = R_ib;          // v_base = R_ib · v_imu

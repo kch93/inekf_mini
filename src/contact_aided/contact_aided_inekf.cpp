@@ -1,4 +1,4 @@
-#include "inekf_mini/contact_aided_inekf.h"
+#include "contact_aided_inekf.h"
 
 #include <stdexcept>
 #include <string>
